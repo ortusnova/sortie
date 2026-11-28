@@ -64,6 +64,7 @@ import (
 	_ "github.com/sortie-ai/sortie/internal/tracker/huly"
 	_ "github.com/sortie-ai/sortie/internal/tracker/jira"
 	_ "github.com/sortie-ai/sortie/internal/tracker/linear"
+	_ "github.com/sortie-ai/sortie/internal/tracker/planstore"
 )
 
 // exitCodeWorkFailed is the exit status of a --once run whose work did not

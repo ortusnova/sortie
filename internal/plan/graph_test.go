@@ -42,9 +42,9 @@ func TestDecodeRejectsUnsupportedVersion(t *testing.T) {
 	t.Parallel()
 
 	g := newGraph().build()
-	g.SchemaVersion = 3
+	g.SchemaVersion = 4
 	msg := decodeErr(t, encode(t, g))
-	if !strings.Contains(msg, "schema_version 3") || !strings.Contains(msg, "versions 1 to 2") {
+	if !strings.Contains(msg, "schema_version 4") || !strings.Contains(msg, "versions 1 to 3") {
 		t.Errorf("error %q does not name both versions", msg)
 	}
 }
@@ -57,6 +57,58 @@ func TestDecodeReadsVersionsOneAndTwo(t *testing.T) {
 		if _, err := Decode(encode(t, g)); err != nil {
 			t.Errorf("Decode(version %d) error = %v", v, err)
 		}
+	}
+}
+
+func TestDecodeVersion3States(t *testing.T) {
+	t.Parallel()
+	story := func(version int, edit func(*Node)) Graph {
+		g := newGraph().epic("billing", ApprovalApproved, "invoice").build()
+		g.SchemaVersion = version
+		for i := range g.Nodes {
+			if g.Nodes[i].Kind == KindStory {
+				g.Nodes[i].State = StateApproved
+				if g.Nodes[i].Approval != ApprovalApproved {
+					g.Nodes[i].State = StateDraft
+				}
+				edit(&g.Nodes[i])
+			}
+		}
+		return g
+	}
+	good := story(3, func(n *Node) {
+		n.Lineage = []string{"billing/old", n.PlanKey}
+		n.Decisions = []Decision{{Path: "openspec/decisions/x.yaml", Decision: "approve", By: "brian",
+			Commit: strings.Repeat("a", 40), Digest: "sha256:" + strings.Repeat("b", 64)}}
+	})
+	if _, err := Decode(encode(t, good)); err != nil {
+		t.Fatalf("Decode(good version 3) error = %v", err)
+	}
+	for name, tc := range map[string]struct {
+		g    Graph
+		want string
+	}{
+		"no state":         {story(3, func(n *Node) { n.State = "" }), "is not one of"},
+		"unknown state":    {story(3, func(n *Node) { n.State = "paused" }), "is not one of"},
+		"disagrees":        {story(3, func(n *Node) { n.State = StateNeedsRevision }), "disagrees with state"},
+		"state before v3":  {story(2, func(n *Node) {}), "need schema_version 3"},
+		"unknown decision": {story(3, func(n *Node) { n.Decisions = []Decision{{Decision: "pause"}} }), "is not approve"},
+	} {
+		if msg := decodeErr(t, encode(t, tc.g)); !strings.Contains(msg, tc.want) {
+			t.Errorf("%s: error %q does not contain %q", name, msg, tc.want)
+		}
+	}
+}
+
+func TestVersion3UIStoryNeedsAnApproval(t *testing.T) {
+	t.Parallel()
+	n := Node{Kind: KindStory, Review: ReviewUI, Covers: []string{"c#r"}, Approval: ApprovalDraft, State: StateDraft}
+	if n.synced() || n.releases() {
+		t.Errorf("a version 3 ui story without an approval syncs or releases")
+	}
+	n.State = ""
+	if !n.synced() || !n.releases() {
+		t.Errorf("a version 2 ui story that covers a requirement no longer syncs and releases")
 	}
 }
 
