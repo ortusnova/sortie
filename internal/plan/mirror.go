@@ -115,12 +115,15 @@ type MirrorResult struct {
 	// Issues maps each plan key to its mirror issue's ID, the issues
 	// created by this apply among them.
 	Issues map[string]string `json:"-"`
+
+	// Moved lists the plan keys whose move was made.
+	Moved []string `json:"-"`
 }
 
-// stopsPass reports whether err ends a mirror pass: the mirror cannot be
-// reached or refuses Sortie, or the pass was cancelled. Any other error is
-// one write's.
-func stopsPass(err error) bool {
+// EndsMirrorPass reports whether err ends a mirror pass: the mirror cannot
+// be reached or refuses Sortie, or the pass was cancelled. Any other error
+// is one write's.
+func EndsMirrorPass(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
@@ -134,7 +137,7 @@ func stopsPass(err error) bool {
 // ApplyMirror applies a preview from [ComputeMirror] in the order of a
 // plan sync apply, with the moves where the releases are. A write that
 // fails on its own is recorded and passed over; an error that ends the
-// pass ([stopsPass]) is returned with the result so far. An op whose issue,
+// pass ([EndsMirrorPass]) is returned with the result so far. An op whose issue,
 // or whose parent, blocker or blocked issue, has no ID is not written and
 // is owed, except that a create whose parent has no ID creates the issue
 // without its parent.
@@ -159,7 +162,7 @@ func (s *Syncer) ApplyMirror(ctx context.Context, p Preview) (MirrorResult, erro
 	// attempt runs one write. It reports whether the pass goes on.
 	attempt := func(op, key string, write func() error) (bool, error) {
 		if err := write(); err != nil {
-			if stopsPass(err) {
+			if EndsMirrorPass(err) {
 				return false, err
 			}
 			r.Failures = append(r.Failures, Failure{Op: op, PlanKey: key, Error: err.Error()})
@@ -324,6 +327,7 @@ func (s *Syncer) ApplyMirror(ctx context.Context, p Preview) (MirrorResult, erro
 		}
 		if len(r.Failures) == before {
 			moved++
+			r.Moved = append(r.Moved, op.PlanKey)
 		}
 	}
 	return finish(nil)
