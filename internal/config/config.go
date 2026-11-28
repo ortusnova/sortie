@@ -28,7 +28,12 @@ import (
 // workflow loader. All environment indirection and path expansion is
 // applied at construction time; callers receive fully resolved values.
 type ServiceConfig struct {
-	Tracker   TrackerConfig
+	Tracker TrackerConfig
+
+	// Mirror is the tracker Sortie writes the plan and its own activity
+	// to and never takes work from. Nil when the workflow names none.
+	Mirror *TrackerConfig
+
 	Polling   PollingConfig
 	Workspace WorkspaceConfig
 	Hooks     HooksConfig
@@ -628,6 +633,7 @@ func describeExtensionValue(v any) string {
 // core schema. Anything else is collected into extensions.
 var knownTopLevelKeys = map[string]bool{
 	"tracker":       true,
+	"mirror":        true,
 	"polling":       true,
 	"workspace":     true,
 	"hooks":         true,
@@ -765,6 +771,11 @@ func NewServiceConfig(raw map[string]any, opts ...ServiceConfigOption) (ServiceC
 		}
 	}
 
+	mirror, err := buildMirrorConfig(raw, envKeys)
+	if err != nil {
+		return ServiceConfig{}, err
+	}
+
 	polling, err := buildPollingConfig(extractSubMap(raw, "polling"))
 	if err != nil {
 		return ServiceConfig{}, err
@@ -847,9 +858,14 @@ func NewServiceConfig(raw map[string]any, opts ...ServiceConfigOption) (ServiceC
 	}
 
 	registerConfigSecrets(tracker, reactions, notifications, extensions, raw)
+	if mirror != nil {
+		redact.Add("mirror.api_key", mirror.APIKey)
+		redact.AddURLCredentials("mirror.endpoint", mirror.Endpoint)
+	}
 
 	cfg := ServiceConfig{
 		Tracker:                 tracker,
+		Mirror:                  mirror,
 		Polling:                 polling,
 		Workspace:               workspace,
 		Hooks:                   hooks,
@@ -937,70 +953,76 @@ func registerCredentialString(path, key, value string, registerURLsWhole bool) {
 }
 
 func buildTrackerConfig(m map[string]any, envKeys map[string]bool) (TrackerConfig, error) {
+	return buildTrackerSection("tracker", m, envKeys)
+}
+
+// buildTrackerSection parses a section with the fields of tracker:, the
+// tracker's own or a mirror's, naming each field under section.
+func buildTrackerSection(section string, m map[string]any, envKeys map[string]bool) (TrackerConfig, error) {
 	commentsMap := extractSubMap(m, "comments")
 
 	endpoint, fault := typeutil.StringField(m, "endpoint")
 	if fault != nil {
-		return TrackerConfig{}, &ConfigError{Field: "tracker.endpoint", Message: fault.Reason()}
+		return TrackerConfig{}, &ConfigError{Field: section + ".endpoint", Message: fault.Reason()}
 	}
-	if !envKeys["tracker.endpoint"] {
+	if !envKeys[section+".endpoint"] {
 		endpoint = resolveEnvRef(endpoint)
 	}
 
 	apiKey, fault := typeutil.StringField(m, "api_key")
 	if fault != nil {
-		return TrackerConfig{}, &ConfigError{Field: "tracker.api_key", Message: fault.Reason()}
+		return TrackerConfig{}, &ConfigError{Field: section + ".api_key", Message: fault.Reason()}
 	}
-	if !envKeys["tracker.api_key"] {
+	if !envKeys[section+".api_key"] {
 		apiKey = resolveEnv(apiKey)
 	}
 
 	project, fault := typeutil.StringField(m, "project")
 	if fault != nil {
-		return TrackerConfig{}, &ConfigError{Field: "tracker.project", Message: fault.Reason()}
+		return TrackerConfig{}, &ConfigError{Field: section + ".project", Message: fault.Reason()}
 	}
-	if !envKeys["tracker.project"] {
+	if !envKeys[section+".project"] {
 		project = resolveEnvRef(project)
 	}
 
 	queryFilter, fault := typeutil.StringField(m, "query_filter")
 	if fault != nil {
-		return TrackerConfig{}, &ConfigError{Field: "tracker.query_filter", Message: fault.Reason()}
+		return TrackerConfig{}, &ConfigError{Field: section + ".query_filter", Message: fault.Reason()}
 	}
-	if !envKeys["tracker.query_filter"] {
+	if !envKeys[section+".query_filter"] {
 		queryFilter = resolveEnvRef(queryFilter)
 	}
 
 	handoffState, fault := typeutil.StringField(m, "handoff_state")
 	if fault != nil {
-		return TrackerConfig{}, &ConfigError{Field: "tracker.handoff_state", Message: fault.Reason()}
+		return TrackerConfig{}, &ConfigError{Field: section + ".handoff_state", Message: fault.Reason()}
 	}
 	if rawVal, ok := m["handoff_state"]; ok && rawVal != nil && handoffState == "" {
-		return TrackerConfig{}, &ConfigError{Field: "tracker.handoff_state", Message: "must not be empty"}
+		return TrackerConfig{}, &ConfigError{Field: section + ".handoff_state", Message: "must not be empty"}
 	}
-	if !envKeys["tracker.handoff_state"] {
+	if !envKeys[section+".handoff_state"] {
 		handoffState = resolveEnvRef(handoffState)
 	}
 
 	noChangeState, fault := typeutil.StringField(m, "no_change_state")
 	if fault != nil {
-		return TrackerConfig{}, &ConfigError{Field: "tracker.no_change_state", Message: fault.Reason()}
+		return TrackerConfig{}, &ConfigError{Field: section + ".no_change_state", Message: fault.Reason()}
 	}
 	if rawVal, ok := m["no_change_state"]; ok && rawVal != nil && noChangeState == "" {
-		return TrackerConfig{}, &ConfigError{Field: "tracker.no_change_state", Message: "must not be empty"}
+		return TrackerConfig{}, &ConfigError{Field: section + ".no_change_state", Message: "must not be empty"}
 	}
-	if !envKeys["tracker.no_change_state"] {
+	if !envKeys[section+".no_change_state"] {
 		noChangeState = resolveEnvRef(noChangeState)
 	}
 
 	inProgressState, fault := typeutil.StringField(m, "in_progress_state")
 	if fault != nil {
-		return TrackerConfig{}, &ConfigError{Field: "tracker.in_progress_state", Message: fault.Reason()}
+		return TrackerConfig{}, &ConfigError{Field: section + ".in_progress_state", Message: fault.Reason()}
 	}
 	if rawVal, ok := m["in_progress_state"]; ok && rawVal != nil && inProgressState == "" {
-		return TrackerConfig{}, &ConfigError{Field: "tracker.in_progress_state", Message: "must not be empty"}
+		return TrackerConfig{}, &ConfigError{Field: section + ".in_progress_state", Message: "must not be empty"}
 	}
-	if !envKeys["tracker.in_progress_state"] {
+	if !envKeys[section+".in_progress_state"] {
 		inProgressState = resolveEnvRef(inProgressState)
 	}
 
@@ -1008,12 +1030,12 @@ func buildTrackerConfig(m map[string]any, envKeys map[string]bool) (TrackerConfi
 	for _, key := range planStateKeys {
 		v, fault := typeutil.StringField(m, key)
 		if fault != nil {
-			return TrackerConfig{}, &ConfigError{Field: "tracker." + key, Message: fault.Reason()}
+			return TrackerConfig{}, &ConfigError{Field: section + "." + key, Message: fault.Reason()}
 		}
 		if rawVal, ok := m[key]; ok && rawVal != nil && v == "" {
-			return TrackerConfig{}, &ConfigError{Field: "tracker." + key, Message: "must not be empty"}
+			return TrackerConfig{}, &ConfigError{Field: section + "." + key, Message: "must not be empty"}
 		}
-		if !envKeys["tracker."+key] {
+		if !envKeys[section+"."+key] {
 			v = resolveEnvRef(v)
 		}
 		planStates[key] = v
@@ -1028,16 +1050,16 @@ func buildTrackerConfig(m map[string]any, envKeys map[string]bool) (TrackerConfi
 		if n, cerr := coerceInt(mapVal(m, "api_version")); cerr == nil {
 			apiVersion = strconv.Itoa(n)
 		} else {
-			return TrackerConfig{}, &ConfigError{Field: "tracker.api_version", Message: fault.Reason()}
+			return TrackerConfig{}, &ConfigError{Field: section + ".api_version", Message: fault.Reason()}
 		}
 	}
-	if !envKeys["tracker.api_version"] {
+	if !envKeys[section+".api_version"] {
 		apiVersion = resolveEnvRef(apiVersion)
 	}
 
 	kind, fault := typeutil.StringField(m, "kind")
 	if fault != nil {
-		return TrackerConfig{}, &ConfigError{Field: "tracker.kind", Message: fault.Reason()}
+		return TrackerConfig{}, &ConfigError{Field: section + ".kind", Message: fault.Reason()}
 	}
 
 	return TrackerConfig{
@@ -1062,6 +1084,68 @@ func buildTrackerConfig(m map[string]any, envKeys map[string]bool) (TrackerConfi
 			OnFailure:    coerceBool(commentsMap, "on_failure"),
 		},
 	}, nil
+}
+
+// buildMirrorConfig parses the mirror: section, nil when the workflow has
+// none. A mirror is never polled and runs no worker, so only its kind and
+// its own state names are checked here: it must name the backlog,
+// release, done and cancel states, and its roles must name different
+// states, except that no_change_state may share the handoff, done or
+// cancel state.
+func buildMirrorConfig(raw map[string]any, envKeys map[string]bool) (*TrackerConfig, error) {
+	v, ok := raw["mirror"]
+	if !ok || v == nil {
+		return nil, nil
+	}
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil, &ConfigError{Field: "mirror", Message: "expected a map with the fields of tracker, got " + describeExtensionValue(v)}
+	}
+	mirror, err := buildTrackerSection("mirror", m, envKeys)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(mirror.Kind) == "" {
+		return nil, &ConfigError{Field: "mirror.kind", Message: "is required"}
+	}
+	for _, key := range []string{"handoff_state", "no_change_state", "in_progress_state", "release_state", "backlog_state", "cancel_state", "done_state"} {
+		if rawVal, ok := m[key]; ok && rawVal != nil && mirror.roleState(key) == "" {
+			return nil, &ConfigError{Field: "mirror." + key, Message: "resolved to empty (check environment variable)"}
+		}
+	}
+	for _, key := range []string{"backlog_state", "release_state", "done_state", "cancel_state"} {
+		if mirror.roleState(key) == "" {
+			return nil, &ConfigError{Field: "mirror." + key, Message: "is required: a mirror moves each story to the state its own state maps to"}
+		}
+	}
+	roles := []string{"backlog_state", "release_state", "in_progress_state", "handoff_state", "done_state", "cancel_state", "no_change_state"}
+	for i, a := range roles {
+		for _, b := range roles[i+1:] {
+			sa, sb := mirror.roleState(a), mirror.roleState(b)
+			if sa == "" || !strings.EqualFold(sa, sb) {
+				continue
+			}
+			if b == "no_change_state" && (a == "handoff_state" || a == "done_state" || a == "cancel_state") {
+				continue
+			}
+			return nil, &ConfigError{Field: "mirror." + b,
+				Message: fmt.Sprintf("%q is also mirror.%s; each role needs a state of its own, except that no_change_state may be the handoff, done or cancel state", sb, a)}
+		}
+	}
+	return &mirror, nil
+}
+
+// roleState returns the state the section names for one role key.
+func (t TrackerConfig) roleState(key string) string {
+	switch key {
+	case "handoff_state":
+		return t.HandoffState
+	case "no_change_state":
+		return t.NoChangeState
+	case "in_progress_state":
+		return t.InProgressState
+	}
+	return t.planState(key)
 }
 
 func parseHandoffEvidencePolicy(m map[string]any) (HandoffEvidencePolicy, error) {
