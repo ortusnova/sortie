@@ -27,6 +27,7 @@
   - [2.12 `environment` — Execution Environment](#212-environment--execution-environment)
   - [2.13 `supervisor` — Supervisor Session](#213-supervisor--supervisor-session)
   - [2.14 `health` — Health Checks Before Runs Fail](#214-health--health-checks-before-runs-fail)
+  - [2.15 `mirror` — Tracker Mirror](#215-mirror--tracker-mirror)
 - [3. Environment Variable Overrides](#3-environment-variable-overrides)
   - [3.1 Source Precedence](#31-source-precedence)
   - [3.2 Curated Variable List](#32-curated-variable-list)
@@ -138,10 +139,11 @@ After parsing, the loader produces a struct with three fields:
 
 ### 2.1 Top-Level Keys
 
-The core schema recognizes fourteen top-level keys:
+The core schema recognizes fifteen top-level keys:
 
 ```yaml
 tracker: # Issue tracker connection and query settings
+mirror: # A second tracker Sortie writes the plan to and never takes work from
 polling: # Poll loop timing
 workspace: # Workspace root path
 hooks: # Workspace lifecycle hook scripts
@@ -2552,6 +2554,71 @@ The kit writes one JSON object, replacing the whole file at once, each time it c
 The deploy check fails when the file cannot be read, is longer than 64 KiB, is not such an object, or lacks `status` or `updated_at`; when `updated_at` is more than an hour old; when `status` is `failed`; or when `behind_since` is more than 30 minutes old. Unknown fields are ignored.
 
 **Reload.** The section reloads: the next check reads the new path and credential list.
+
+---
+
+### 2.15 `mirror` — Tracker Mirror
+
+A mirror is a second tracker that people read. Sortie writes the plan and its own activity to it: one issue per epic and story of the plan graph, each story's state, and each comment Sortie posts on a story. It takes nothing from it: no candidate, blocker, state or decision. Any tracker kind whose adapter can find issues by plan key can be a mirror, and the mirror code names no kind.
+
+```yaml
+tracker:
+  kind: plan-store
+  # ...
+mirror:
+  kind: huly
+  endpoint: $HULY_URL
+  api_key: $HULY_TOKEN
+  project: ONS
+  backlog_state: Backlog
+  release_state: Todo
+  in_progress_state: In Progress
+  handoff_state: Human Review
+  no_change_state: Human Review
+  done_state: Done
+  cancel_state: Canceled
+huly:
+  workspace: ortus-nova
+  epic_type: Epic
+  story_type: Story
+```
+
+`mirror` takes the fields of [`tracker`](#22-tracker--issue-tracker-configuration), with the same `$VAR` handling, and its kind reads its own top-level block (here `huly`), as the tracker's does. A tracker and a mirror of the same kind therefore share that block.
+
+**Which fields count.** A mirror is never polled and runs no worker, so `active_states`, `terminal_states`, `query_filter` and `comments` are not needed; when set they are passed to the adapter and checked by its kind. The state fields name the mirror's state for each role:
+
+| Role        | Field               | A story is in it when                         |
+|-------------|---------------------|-----------------------------------------------|
+| backlog     | `backlog_state`     | it is a draft, or needs revision              |
+| release     | `release_state`     | it is approved and not started                |
+| in progress | `in_progress_state` | Sortie moved it to `tracker.in_progress_state` |
+| handoff     | `handoff_state`     | Sortie moved it to `tracker.handoff_state`    |
+| no change   | `no_change_state`   | Sortie moved it to `tracker.no_change_state`  |
+| done        | `done_state`        | it is delivered                               |
+| cancel      | `cancel_state`      | it is retired or cancelled                    |
+
+A story's mirror state is the mirror's state for the role of its tracker state. A tracker state that two roles share takes the first of done, cancel, handoff, in progress, release, backlog, no change. A tracker state with no role, or a role the mirror names no state for, leaves the issue's state as it is and is reported in `unmapped_states`. An epic is done when all its stories are delivered, retired or cancelled and one was delivered; cancelled when all are retired or cancelled; in progress when one has started or been delivered (a story in a state with no role counts as started); and in the backlog otherwise.
+
+**Startup refuses**, naming the field:
+
+- `mirror.kind` missing, or not a registered tracker kind;
+- `mirror.kind` and `mirror.project` equal to the tracker's;
+- a mirror kind that cannot find issues by plan key;
+- a `tracker.kind` that reads no plan graph (today only `plan-store` does): there is no plan to mirror;
+- `backlog_state`, `release_state`, `done_state` or `cancel_state` missing, or two roles naming one state, except that `no_change_state` may be the handoff, done or cancel state;
+- `api_key` or `project` missing when the kind requires them, and any error the kind's own checks report, with each `tracker.` field path written as `mirror.`.
+
+**What is written.** Every node of the graph, drafts included, with its title, body, parent, blocks, review and repository labels, and its approver where the kind declares `approval_fields`. A write the kind has no capability for is skipped and the others are made: without `set_parent` a story is created without its parent, without `link_dependency` no blocks relation is written, and the state API lists what is missing. An issue that already carries a plan key of the graph is taken over, never created again. An issue whose plan key left the graph moves to `cancel_state` with one comment saying so; it is never deleted, and it follows its story again if the plan key comes back. A story's repository labels are written even for a repository the workflow does not list; the state API reports it.
+
+**Comments.** Each comment Sortie posts on a story in the tracker, its agents' comments included, is posted once to the story's mirror issue, in the order the mirror found them, and so is each withdraw or cancel decision of the graph, with its author and reason. Sortie records them in its database (`mirror_comments`), so a restart or an outage repeats none and loses none. The first pass for a mirror records every comment and decision that already exists without posting it. A comment a person writes in the mirror is never read.
+
+**Edits people make in the mirror** change nothing Sortie does, and are not looked for: an edit lasts until Sortie next writes the same field. A state or label that differs from Sortie's is written again at the next pass; a body edited by hand stays until the story's body changes in the plan.
+
+**Timing.** The mirror makes one pass at start and then every `polling.interval_ms`, on its own goroutine: the work loop never waits on it. A state Sortie moves a story to and a comment it posts reach the mirror within one poll interval; a change to the plan graph itself is read at the tracker's next candidate fetch, so it takes up to two. After a failed pass the next waits twice as long, up to ten minutes or the poll interval when that is longer. A pass has a deadline of five minutes. A write that fails on its own is reported and passed over; an unreachable mirror or a refused credential ends the pass, and the next pass makes every write it owes.
+
+**Status.** `GET /api/v1/state` serves `mirror`, absent without a mirror: `kind`, `project`, `last_pass_at`, `last_success_at`, `last_error`, `next_pass_at`, `owed` (`plan_writes`, `moves`, `comments`), `missing_capabilities`, `unmapped_states`, `removed_from_plan` (until each issue is in the cancel state), `unlisted_repositories`, `missing_repositories` and `failures`.
+
+**Reload.** The mirror's adapter is built at start, as the tracker's is. A reload changes its state names; a reload that adds or removes `mirror`, or changes its kind, endpoint or project, takes effect at the next start.
 
 ---
 
@@ -7022,6 +7089,8 @@ Sortie watches `WORKFLOW.md` for filesystem changes and automatically re-reads a
 | `tracker.in_progress_state`            | Future dispatches, not in-flight sessions.                                                     |
 | `tracker.handoff_evidence`             | Future worker attempts, not in-flight sessions.                                                |
 | `tracker.comments.*`                   | Deprecated. The next event routes by the reloaded value: future dispatches (`on_dispatch`) and future worker exits (`on_completion`, `on_failure`). |
+| `mirror.kind`, `mirror.endpoint`, `mirror.project`, `mirror.api_key` | Requires restart; a reload that adds or removes `mirror` also takes effect at the next start. |
+| `mirror.*_state`                       | The next mirror pass.                                                                          |
 | `polling.interval_ms`                  | **Immediate** — affects future tick scheduling.                                                |
 | `workspace.root`                       | Future workspace operations.                                                                   |
 | `workspace.retention_days`             | Dynamic reload. Applies on the next sweep pass.                                                |
@@ -7452,6 +7521,7 @@ A flat reference of every configuration field, for quick lookup. The "Env Overri
 | `tracker.backlog_state`                 | string           | _(absent)_                   | `SORTIE_TRACKER_BACKLOG_STATE`           | Required with release_state; in neither list; not handoff                              |
 | `tracker.cancel_state`                  | string           | _(absent)_                   | `SORTIE_TRACKER_CANCEL_STATE`            | Required with release_state; must be terminal                                          |
 | `tracker.done_state`                    | string           | _(absent)_                   | `SORTIE_TRACKER_DONE_STATE`              | Required with release_state; must be terminal                                          |
+| `mirror.*`                              | as `tracker.*`   | _(absent)_                   | —                                        | A second tracker written only; see [2.15](#215-mirror--tracker-mirror). Requires `backlog_state`, `release_state`, `done_state`, `cancel_state` |
 | `tracker.api_version`                   | string           | `"3"`                        | —                                        | Jira only; `"3"` (Cloud) or `"2"` (Server/DC); `$VAR` supported; quote the value       |
 | `tracker.comments.on_dispatch`          | bool             | `false`                      | `SORTIE_TRACKER_COMMENTS_ON_DISPATCH`    | Deprecated; subscribes `tracker_comment` to `session.started`                          |
 | `tracker.comments.on_completion`        | bool             | `false`                      | `SORTIE_TRACKER_COMMENTS_ON_COMPLETION`  | Deprecated; subscribes `tracker_comment` to `session.completed` and `session.stopped`  |
