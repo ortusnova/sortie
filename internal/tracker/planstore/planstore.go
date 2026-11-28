@@ -49,6 +49,7 @@ func init() {
 	registry.Trackers.RegisterWithMeta(Kind, New, registry.TrackerMeta{
 		BlockerSource:         registry.BlockersFromCandidates,
 		ValidateTrackerConfig: validateConfig,
+		PlanGraphSource:       true,
 	})
 }
 
@@ -66,6 +67,7 @@ func validateConfig(fields registry.TrackerConfigFields) []registry.ValidationDi
 var (
 	_ domain.TrackerAdapter = (*Adapter)(nil)
 	_ domain.PlanKeyFinder  = (*Adapter)(nil)
+	_ plan.GraphSource      = (*Adapter)(nil)
 )
 
 // Adapter reads stories from the plan graph its command prints, and keeps
@@ -78,6 +80,7 @@ type Adapter struct {
 	run     func(ctx context.Context, argv []string) ([]byte, error)
 
 	mu       sync.RWMutex
+	graph    plan.Graph           // the last graph read
 	nodes    map[string]plan.Node // story plan key -> node, from the last graph read
 	blockers map[string][]string  // story plan key -> the plan keys that block it
 	byIdent  map[string]string    // identifier -> plan key
@@ -192,9 +195,26 @@ func (a *Adapter) refresh(ctx context.Context) error {
 		}
 	}
 	a.mu.Lock()
-	a.nodes, a.blockers, a.byIdent = nodes, blockers, byIdent
+	a.graph, a.nodes, a.blockers, a.byIdent = g, nodes, blockers, byIdent
 	a.mu.Unlock()
 	return nil
+}
+
+// PlanGraph returns the last graph the command printed, reading it first
+// when none was read yet. Every comment this adapter holds is one Sortie
+// wrote.
+func (a *Adapter) PlanGraph(ctx context.Context) (plan.Graph, error) {
+	var g plan.Graph
+	err := trackermetrics.Track(a.metrics, "plan_graph", func() error {
+		if err := a.ensure(ctx); err != nil {
+			return err
+		}
+		a.mu.RLock()
+		g = a.graph
+		a.mu.RUnlock()
+		return nil
+	})
+	return g, err
 }
 
 // ensure reads the graph when none was read yet.
