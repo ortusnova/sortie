@@ -2583,7 +2583,7 @@ huly:
   story_type: Story
 ```
 
-`mirror` takes the fields of [`tracker`](#22-tracker--issue-tracker-configuration), with the same `$VAR` handling, and its kind reads its own top-level block (here `huly`), as the tracker's does. A tracker and a mirror of the same kind therefore share that block.
+`mirror` takes the fields of [`tracker`](#22-tracker--issue-tracker-configuration), with the same `$VAR` handling, and its kind reads its own top-level block (here `huly`), as the tracker's does, so that block is no unknown key. A tracker and a mirror of the same kind therefore share it. A misspelt field of `mirror` is reported as one of `tracker` is.
 
 **Which fields count.** A mirror is never polled and runs no worker, so `active_states`, `terminal_states`, `query_filter` and `comments` are not needed; when set they are passed to the adapter and checked by its kind. The state fields name the mirror's state for each role:
 
