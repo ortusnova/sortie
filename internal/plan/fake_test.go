@@ -17,13 +17,15 @@ import (
 type fakeTracker struct {
 	domain.TrackerAdapter
 
-	mu      sync.Mutex
-	issues  []*domain.PlanIssue
-	writes  int
-	failAt  int
-	listErr error
-	seq     int
-	log     []string
+	mu     sync.Mutex
+	issues []*domain.PlanIssue
+	writes int
+	failAt int
+	// failKind is the kind of the injected failure; empty is transport.
+	failKind domain.TrackerErrorKind
+	listErr  error
+	seq      int
+	log      []string
 }
 
 func newFakeTracker() *fakeTracker { return &fakeTracker{} }
@@ -38,7 +40,7 @@ func (f *fakeTracker) tracker() Tracker {
 func (f *fakeTracker) write(op string) error {
 	f.writes++
 	if f.failAt > 0 && f.writes == f.failAt {
-		return &domain.TrackerError{Kind: domain.ErrTrackerTransport, Message: "fake: injected failure on " + op}
+		return &domain.TrackerError{Kind: cmp.Or(f.failKind, domain.ErrTrackerTransport), Message: "fake: injected failure on " + op}
 	}
 	f.log = append(f.log, op)
 	return nil

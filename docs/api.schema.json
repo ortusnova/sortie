@@ -1065,6 +1065,25 @@
       ],
       "type": "object"
     },
+    "Failure": {
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "op": {
+          "type": "string"
+        },
+        "plan_key": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "plan_key",
+        "error"
+      ],
+      "type": "object"
+    },
     "ForgeHoldResponse": {
       "properties": {
         "branch": {
@@ -2231,6 +2250,25 @@
       ],
       "type": "object"
     },
+    "IssueRef": {
+      "properties": {
+        "identifier": {
+          "type": "string"
+        },
+        "issue_id": {
+          "type": "string"
+        },
+        "plan_key": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "plan_key",
+        "issue_id",
+        "identifier"
+      ],
+      "type": "object"
+    },
     "IssueResponse": {
       "properties": {
         "issue_type": {
@@ -2583,6 +2621,25 @@
       "required": [
         "reason",
         "passes"
+      ],
+      "type": "object"
+    },
+    "Owed": {
+      "properties": {
+        "comments": {
+          "type": "integer"
+        },
+        "moves": {
+          "type": "integer"
+        },
+        "plan_writes": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "plan_writes",
+        "moves",
+        "comments"
       ],
       "type": "object"
     },
@@ -6332,6 +6389,9 @@
         "loop": {
           "$ref": "#/$defs/LoopResponse"
         },
+        "mirror": {
+          "$ref": "#/$defs/Status"
+        },
         "park_releases": {
           "anyOf": [
             {
@@ -6506,6 +6566,121 @@
         "waits",
         "pulls",
         "supervisor_actions"
+      ],
+      "type": "object"
+    },
+    "Status": {
+      "properties": {
+        "failures": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/Failure"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "type": "string"
+        },
+        "last_error": {
+          "type": "string"
+        },
+        "last_pass_at": {
+          "type": "string"
+        },
+        "last_success_at": {
+          "type": "string"
+        },
+        "missing_capabilities": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "missing_repositories": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "next_pass_at": {
+          "type": "string"
+        },
+        "owed": {
+          "$ref": "#/$defs/Owed"
+        },
+        "project": {
+          "type": "string"
+        },
+        "removed_from_plan": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/IssueRef"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unlisted_repositories": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/UnlistedRepository"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unmapped_states": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/Unmapped"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "project",
+        "owed",
+        "missing_capabilities",
+        "unmapped_states",
+        "removed_from_plan",
+        "unlisted_repositories",
+        "missing_repositories",
+        "failures"
       ],
       "type": "object"
     },
@@ -7514,6 +7689,21 @@
       ],
       "type": "object"
     },
+    "UnlistedRepository": {
+      "properties": {
+        "plan_key": {
+          "type": "string"
+        },
+        "repository": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "plan_key",
+        "repository"
+      ],
+      "type": "object"
+    },
     "Unmanaged": {
       "properties": {
         "name": {
@@ -7530,6 +7720,21 @@
       "required": [
         "name",
         "since"
+      ],
+      "type": "object"
+    },
+    "Unmapped": {
+      "properties": {
+        "plan_key": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "plan_key",
+        "state"
       ],
       "type": "object"
     },

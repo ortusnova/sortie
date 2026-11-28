@@ -137,7 +137,8 @@ type TrackerAdapter interface {
 	// the tracker.
 	//
 	// The text parameter is plain text; adapters convert to their native
-	// format internally (e.g. ADF wrapping for Jira).
+	// format internally (for example, wrapping it in the tracker's own
+	// rich-text document format).
 	//
 	// Returns nil on success. Returns a [*TrackerError] on tracker failure:
 	//   - [ErrTrackerTransport]: network or server failure.

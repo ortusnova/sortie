@@ -612,6 +612,29 @@ The event loop writes the row when a run's exit records the part and at each cha
 
 The event loop writes the row when the route accepts a story and at each phase change, and deletes it when the story is proven, reverted, or given up. At startup the rows are loaded before the first tick, so the story in flight goes on from its phase with its deadline. A `merged` row of `plan_satisfaction` is written for such a story only once it is proven, and a `merged` row is deleted, the only deletion of that table, when the forge shows a merged pull request that reverts it.
 
+**`mirror_comments`**: the comments a tracker mirror is owed or was given (Section 11, Tracker mirror) (migration 1023)
+
+| Column        | Type             | Notes |
+| ------------- | ---------------- | ----- |
+| `mirror`      | TEXT NOT NULL    | Hex SHA-256 of the mirror's kind, endpoint and project; part of the primary key |
+| `comment_key` | TEXT NOT NULL    | `tracker:<issue id>:<comment id>`, `decision:<commit>:<path>`, or `removed:<plan key>`; part of the primary key |
+| `plan_key`    | TEXT NOT NULL    | The story whose mirror issue gets the comment |
+| `seq`         | INTEGER NOT NULL | The order the mirror found its comments in; a story's comments are posted in it |
+| `body`        | TEXT NOT NULL    | The text to post, and to settle a `posting` row with |
+| `status`      | TEXT NOT NULL    | `owed`, `posting` (the post started), or `posted` |
+| `updated_at`  | TEXT NOT NULL    | RFC 3339 UTC of the last change |
+
+The mirror's goroutine adds a row for each comment a pass finds without one, sets `posting` just before the post and `posted` once it succeeded. A `posting` row found at the start of a pass is settled by reading the mirror issue's comments for `body`. A row stays once posted, so no comment is posted twice; a `removed:` row is deleted when its plan key comes back into the plan graph, so a second removal comments again. A restart loses no owed comment: the rows are the record.
+
+**`mirror_baselines`**: the mirrors whose first pass ran (migration 1023)
+
+| Column       | Type             | Notes |
+| ------------ | ---------------- | ----- |
+| `mirror`     | TEXT PRIMARY KEY | As in `mirror_comments` |
+| `created_at` | TEXT NOT NULL    | RFC 3339 UTC of the first pass |
+
+A mirror's first pass records every comment and decision that exists as `posted`, without posting it, and writes this row in the same transaction. Rows are never deleted.
+
 ### 19.3 Migration Strategy
 
 - Migrations are numbered sequentially and applied in order at startup.

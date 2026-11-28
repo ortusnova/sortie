@@ -291,3 +291,35 @@ func TestTheCommandRuns(t *testing.T) {
 		t.Errorf("error = %v, want the command's stderr", err)
 	}
 }
+
+func TestPlanGraphIsTheLastGraphRead(t *testing.T) {
+	t.Parallel()
+	a, f := newAdapter(t, graph(t, []plan.Node{story("billing/a", plan.StateDraft)}), "")
+	g, err := a.PlanGraph(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g.Nodes) != 2 || g.Nodes[0].Kind != plan.KindEpic || g.Nodes[1].PlanKey != "billing/a" {
+		t.Fatalf("graph nodes = %+v, want the epic and billing/a", g.Nodes)
+	}
+	f.out = graph(t, []plan.Node{story("billing/a", plan.StateDraft), story("billing/b", plan.StateDraft)})
+	if _, err := a.FetchCandidateIssues(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	g, err = a.PlanGraph(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g.Nodes) != 3 {
+		t.Fatalf("graph after a candidate fetch has %d nodes, want 3", len(g.Nodes))
+	}
+}
+
+func TestPlanGraphFailsWhenNoGraphCanBeRead(t *testing.T) {
+	t.Parallel()
+	a, f := newAdapter(t, nil, "")
+	f.err = errors.New("exit status 2")
+	if _, err := a.PlanGraph(context.Background()); err == nil {
+		t.Fatal("PlanGraph succeeded with no graph, want the command's error")
+	}
+}

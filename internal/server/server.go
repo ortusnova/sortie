@@ -17,6 +17,7 @@ import (
 	"github.com/sortie-ai/sortie/internal/dataplane"
 	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/jobtoken"
+	"github.com/sortie-ai/sortie/internal/mirror"
 	"github.com/sortie-ai/sortie/internal/orchestrator"
 	"github.com/sortie-ai/sortie/internal/plan"
 	"github.com/sortie-ai/sortie/internal/pricing"
@@ -431,6 +432,11 @@ type Params struct {
 	// leases while it does not. Nil serves no worker API.
 	WorkersFn func() *worker.Matcher
 
+	// MirrorStatusFn returns the tracker mirror's status, which GET
+	// /api/v1/state serves as mirror. Nil when the workflow names no
+	// mirror.
+	MirrorStatusFn func() mirror.Status
+
 	// WorkerIdentityHeaderFn returns worker.identity_header, the header
 	// that names the worker of a worker API request.
 	WorkerIdentityHeaderFn func() string
@@ -591,6 +597,7 @@ type Server struct {
 	workflowLoadFn     func() (time.Time, error)
 	maskErrorFn        func(string) string
 	workersFn          func() *worker.Matcher
+	mirrorStatusFn     func() mirror.Status
 	workerHeaderFn     func() string
 	jobTokensFn        func() *jobtoken.Issuer
 	dataPlaneFn        func() http.Handler
@@ -704,6 +711,7 @@ func New(params Params) *Server {
 		workflowLoadFn:     params.WorkflowLoadFn,
 		maskErrorFn:        params.MaskErrorFn,
 		workersFn:          params.WorkersFn,
+		mirrorStatusFn:     params.MirrorStatusFn,
 		workerHeaderFn:     params.WorkerIdentityHeaderFn,
 		jobTokensFn:        params.JobTokensFn,
 		dataPlaneFn:        params.DataPlaneFn,

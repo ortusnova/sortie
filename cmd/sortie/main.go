@@ -34,6 +34,7 @@ import (
 	"github.com/sortie-ai/sortie/internal/environment"
 	"github.com/sortie-ai/sortie/internal/forgetoken"
 	"github.com/sortie-ai/sortie/internal/logging"
+	"github.com/sortie-ai/sortie/internal/mirror"
 	"github.com/sortie-ai/sortie/internal/notify/route"
 	"github.com/sortie-ai/sortie/internal/orchestrator"
 	"github.com/sortie-ai/sortie/internal/persistence"
@@ -344,6 +345,9 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 	}
 	defer br.mgr.Stop()
 	if closer, ok := br.trackerAdapter.(io.Closer); ok {
+		defer closer.Close() //nolint:errcheck // best-effort cleanup at shutdown
+	}
+	if closer, ok := br.mirrorAdapter.(io.Closer); ok {
 		defer closer.Close() //nolint:errcheck // best-effort cleanup at shutdown
 	}
 
@@ -1075,6 +1079,17 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 	})
 	o.RestoreRemoteRuns(ctx)
 
+	var mirrorStatus func() mirror.Status
+	if br.mirrorAdapter != nil {
+		m, err := newMirror(br.trackerAdapter, br.mirrorAdapter, br.cfg, br.mgr.Config, store, br.logger)
+		if err != nil {
+			br.logger.Error("failed to start the mirror", slog.Any("error", err))
+			return 1
+		}
+		mirrorStatus = m.Status
+		defer startMirror(ctx, m)()
+	}
+
 	var srv *server.Server
 	if serverEnabled {
 		planProjects := newPlanProjects(br.trackerAdapter, br.cfg, br.mgr.Config, func() domain.TrackerStates {
@@ -1091,6 +1106,7 @@ func run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 		srv = server.New(server.Params{
 			SnapshotFn:             o.ServedSnapshotFunc(),
 			WorkersFn:              o.Workers,
+			MirrorStatusFn:         mirrorStatus,
 			WorkerIdentityHeaderFn: o.WorkerIdentityHeader,
 			JobTokensFn:            o.JobTokens,
 			DataPlaneFn:            o.DataPlane,

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sortie-ai/sortie/internal/domain"
+	"github.com/sortie-ai/sortie/internal/mirror"
 	"github.com/sortie-ai/sortie/internal/orchestrator"
 	"github.com/sortie-ai/sortie/internal/redact"
 	"github.com/sortie-ai/sortie/internal/sentence"
@@ -72,6 +73,10 @@ type stateResponse struct {
 	// Workers lists the checked-in workers, the queue and the live leases
 	// under environment.kind remote; omitted under any other kind.
 	Workers *worker.State `json:"workers,omitempty"`
+
+	// Mirror is the tracker mirror's status; omitted when the workflow
+	// names no mirror.
+	Mirror *mirror.Status `json:"mirror,omitempty"`
 
 	// Loop is how long the event loop holds its work.
 	Loop loopResponse `json:"loop"`
@@ -1608,6 +1613,9 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		resp.Health = toStateHealthResponse(*health, words)
 	}
 	resp.Workers = s.workersState()
+	if s.mirrorStatusFn != nil {
+		resp.Mirror = new(s.mirrorStatusFn())
+	}
 	resp.snapshotFreshness = freshnessOf(snap, time.Now())
 	resp.Loop = toLoopResponse(snap.Loop)
 	s.attachWorkerView(r.Context(), &resp, snap)

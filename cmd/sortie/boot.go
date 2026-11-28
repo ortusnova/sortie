@@ -18,6 +18,7 @@ import (
 	"github.com/sortie-ai/sortie/internal/forgeapp"
 	"github.com/sortie-ai/sortie/internal/forgetoken"
 	"github.com/sortie-ai/sortie/internal/logging"
+	"github.com/sortie-ai/sortie/internal/mirror"
 	"github.com/sortie-ai/sortie/internal/notify/route"
 	"github.com/sortie-ai/sortie/internal/orchestrator"
 	"github.com/sortie-ai/sortie/internal/redact"
@@ -51,6 +52,9 @@ var workflowValidate workflow.ValidateFunc = func(cfg config.ServiceConfig) erro
 	if err := checkRepositoryProvider(cfg); err != nil {
 		return err
 	}
+	if err := mirror.ValidateConfig(cfg, registry.Trackers.Meta); err != nil {
+		return err
+	}
 	return environment.CheckHost(cfg.Environment)
 }
 
@@ -82,6 +86,9 @@ type bootResult struct {
 	path            string
 	preflightParams orchestrator.PreflightParams
 	trackerAdapter  domain.TrackerAdapter
+	// mirrorAdapter is the mirror's adapter; nil when the workflow names
+	// no mirror.
+	mirrorAdapter   domain.TrackerAdapter
 	blockerResolver orchestrator.BlockerResolver
 	serverPort      int
 	serverHost      string
@@ -346,6 +353,12 @@ func boot(ctx context.Context, p bootParams) (bootResult, int) {
 		return mgr.Config().Tracker.States()
 	})
 
+	mirrorAdapter, err := newMirrorAdapter(cfg, mgr.Config)
+	if err != nil {
+		logger.Error("failed to construct mirror adapter", slog.Any("error", err))
+		return bootResult{}, 1
+	}
+
 	trackerMeta, _ := registry.Trackers.Meta(cfg.Tracker.Kind)
 	resolver := blockers.NewResolver(trackerAdapter, trackerMeta.BlockerSource, logger)
 
@@ -368,6 +381,7 @@ func boot(ctx context.Context, p bootParams) (bootResult, int) {
 		path:            path,
 		preflightParams: preflightParams,
 		trackerAdapter:  trackerAdapter,
+		mirrorAdapter:   mirrorAdapter,
 		blockerResolver: blockerResolver,
 		serverPort:      serverPort,
 		serverHost:      serverHost,

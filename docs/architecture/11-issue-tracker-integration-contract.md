@@ -306,6 +306,7 @@ The plan store adapter reads the plan graph (version 3) that the workflow's `gra
 - Its blockers are the graph's `blocks` edges, each with its plan key and its state.
 - `transition_issue`, `comment_issue`, `add_label` and `remove_label` write to the adapter's live state file, which survives a restart; the labels go through the shared label mechanism. A transition to `backlog_state` or `cancel_state` returns `tracker_payload_error`: a pull-back or a cancel is a person's decision, recorded in the store.
 - It implements `PlanKeyFinder`, with each story's ID as its plan key, and declares no write capability: there is nothing to sync into it.
+- It is a plan graph source: it declares `TrackerMeta.PlanGraphSource` and implements `plan.GraphSource`, which returns the last graph it read (§11.8). Every comment it holds is one Sortie wrote.
 
 ### 11.7 Optional Write Capabilities
 
@@ -334,8 +335,25 @@ A plan-keyed issue also reports a digest of the body the last plan write stored,
 **Callers.** The orchestrator never calls a write capability: its tracker writes stay the three points of §11.5. Two callers do, both outside the orchestrator's loop:
 
 - Plan sync, `sortie plan sync` and `POST /api/v1/plan/sync`, which makes the tracker match a validated plan graph (workflow reference §4.6).
+- The tracker mirror, which writes the plan to a second tracker (§11.8).
 - The `tracker_api` tool's planning operations, `create_issue`, `update_issue`, `set_parent`, and `link_dependency`, each offered only when the adapter declares its capability (Section 10.4.5).
 
 **Plan projects.** An adapter may also implement `PlanProjectEnsurer`, which inspects a project of the configured workspace by key and creates one that is missing. Inspection reports whether the project exists and lists, for an operator, what keeps plan writes from working in it, such as a missing task type or state. Creation never changes a project that exists, nor anything that other projects share. When the configured adapter implements it, plan sync serves other projects of the same workspace, each through an adapter of its own built from the workflow with only the project replaced; the orchestrator still polls and dispatches `tracker.project` alone (Section 13.7.2).
 
 **Implemented.** The Huly adapter declares all four, with `custom_field` plan-key storage. It also implements `PlanProjectEnsurer`. Every other adapter declares none, and implements neither.
+
+### 11.8 Tracker Mirror
+
+A workflow may name a mirror (workflow reference §2.15): a second tracker that Sortie writes the plan and its own activity to and never takes work from. The mirror is one code path for every tracker kind. It reaches the mirror only through `TrackerAdapter`, `PlanKeyFinder` and the write capabilities of §11.7 that the mirror's kind declares, and no code outside an adapter's package names a tracker kind or imports an adapter (a test in `internal/adaptertest` fails when it does). Settings that one tracker needs stay in its kind's own block.
+
+**The tracker is the plan graph source.** A mirror needs the whole graph, epics, drafts, edges and decisions included, so the workflow's tracker must be a plan graph source: its kind declares `TrackerMeta.PlanGraphSource` and its adapter implements `plan.GraphSource`, whose `PlanGraph` returns the graph the tracker last read. Its contract also says that every comment the tracker holds on a story was posted by Sortie. Each story's tracker state is read through the tracker's `PlanKeyFinder.ListPlanIssues`. The mirror's kind must declare a `PlanKeyStorage`; it need not declare a write capability, and then receives moves and comments only.
+
+**A pass.** On its own goroutine, once at start and every poll interval, the mirror reads the graph and the tracker's states, computes the mirror's writes with plan sync's diff in mirror mode, applies them, and posts the comments it owes. Mirror mode mirrors every node, drafts included, releases nothing, and moves each issue whose state differs from its target; an issue whose plan key left the graph moves to the mirror's cancel state. A write the mirror's kind has no capability for is left out and counted. A write that fails with a payload, not-found or API error is reported and passed over; a transport or auth error ends the pass, and the wait before the next doubles, up to ten minutes. The plan writes and moves a failed pass left out are recomputed by the next, so they need no record.
+
+**States by role.** Each state has a role (backlog, release, in progress, handoff, no change, done, cancel), named by the matching fields of `tracker` and of `mirror`. A story's target is the mirror's state for the role of its tracker state; a shared state name takes the first of done, cancel, handoff, in progress, release, backlog, no change. An epic's target is derived from its stories' roles.
+
+**Comments.** For each story the mirror reads the tracker's comments, and the withdraw and cancel decisions of the graph, and records each one it has not seen in `mirror_comments` (Section 19.2), keyed by the comment, with the next sequence number. It posts a story's rows in sequence order, marking a row `posting` before the post and `posted` after it; a `posting` row found later is settled by reading the mirror issue's comments for its text. The first pass for a mirror records what exists as posted without posting it (`mirror_baselines`). A comment a person writes in the mirror is never read.
+
+**Never in the way.** The work loop never waits on the mirror, shares no lock with it and reads nothing it holds. The mirror's status, served as `mirror` in `GET /api/v1/state` (Section 13.7.2), says what it owes and why.
+
+**Conformance.** `internal/mirror/mirrortest` is one suite for every mirror adapter. It runs against an in-memory fake in `internal/mirror`, against the Huly adapter over its in-memory Huly on every test run, and against a real Huly project behind `SORTIE_HULY_TEST=1`.

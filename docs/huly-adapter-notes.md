@@ -125,6 +125,12 @@ SORTIE_HULY_WORKSPACE=sortie SORTIE_HULY_PROJECT=HULY SORTIE_HULY_ISSUE=HULY-5 \
 
 The tests post a comment on `SORTIE_HULY_ISSUE`, move it to another state and back, and add and remove a label. They store a probe plan key on it and clear it again. They create plan issues, an epic with stories, link and unlink them, and remove them at the end; set `SORTIE_HULY_KEEP=1` to keep them for a look in the UI. The plan tests need the task types of "Plan task types"; `SORTIE_HULY_EPIC_TYPE` and `SORTIE_HULY_STORY_TYPE` override the names `Epic` and `Story`.
 
+## As a mirror
+
+Huly can be a workflow's `mirror` (workflow reference §2.15): it declares every write capability and stores plan keys in a custom field, so the mirror creates, updates, parents and links issues, labels them, records approvers, moves states and posts comments. The mirror section's `project` names the Huly project and the top-level `huly` block names the workspace and the task types, as for a tracker. Name a state of the project's workflow for each role; on a classic project, `Backlog`, `Todo`, `In Progress`, `Done` and `Canceled`, with a status of the project's own for the handoff role if it has one.
+
+The mirror conformance suite runs against the adapter over the in-memory Huly on every `make test`. `TestIntegration_MirrorConformance` runs it against a real project behind the same variables as the other integration tests. Use a scratch project: the suite creates issues there, and a mirror moves every plan-keyed issue it does not hold to the cancel state.
+
 ## Known gaps
 
 - Candidate reads do not paginate. One `find-all` call returns every matching issue.

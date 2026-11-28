@@ -164,6 +164,11 @@ type TrackerMeta struct {
 	// issue. Required when WriteCapabilities is non-empty.
 	PlanKeyStorage PlanKeyStorage
 
+	// PlanGraphSource declares that the adapter reads its stories from a
+	// plan graph and serves it through plan.GraphSource, so that a mirror
+	// can be configured for a workflow that names it as its tracker.
+	PlanGraphSource bool
+
 	// Implementation is a value of the adapter's concrete type, usually
 	// a typed nil pointer, that registration checks against the
 	// capability interfaces. Required when WriteCapabilities is
