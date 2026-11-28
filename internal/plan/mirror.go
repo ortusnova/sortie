@@ -127,8 +127,7 @@ func EndsMirrorPass(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
-	var te *domain.TrackerError
-	if errors.As(err, &te) {
+	if te, ok := errors.AsType[*domain.TrackerError](err); ok {
 		return te.Kind == domain.ErrTrackerTransport || te.Kind == domain.ErrTrackerAuth
 	}
 	return true

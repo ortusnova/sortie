@@ -23,8 +23,8 @@ func (fixtureMirror) ListPlanIssues(context.Context, bool) ([]domain.PlanIssue, 
 	return []domain.PlanIssue{}, nil
 }
 
-func (fixtureMirror) FindIssueByPlanKey(context.Context, string) (domain.PlanIssue, error) {
-	return domain.PlanIssue{}, &domain.TrackerError{Kind: domain.ErrTrackerNotFound}
+func (fixtureMirror) FindIssueByPlanKey(_ context.Context, key string) (domain.PlanIssue, error) {
+	return domain.PlanIssue{PlanKey: key}, &domain.TrackerError{Kind: domain.ErrTrackerNotFound, Message: key}
 }
 
 func init() {

@@ -48,7 +48,7 @@ func newRig(t *testing.T, h Harness) *rig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ledger.Close() }) //nolint:errcheck // test cleanup
+	t.Cleanup(func() { _ = ledger.Close() })
 	if err := ledger.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
