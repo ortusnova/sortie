@@ -246,6 +246,12 @@ export interface ErrorResponse {
   error: ErrorDetail;
 }
 
+export interface Failure {
+  op: string;
+  plan_key: string;
+  error: string;
+}
+
 export interface ForgeHoldResponse {
   repository: string;
   branch: string;
@@ -486,6 +492,12 @@ export interface IssueOutcomeResponse {
   status_text_full: string;
 }
 
+export interface IssueRef {
+  plan_key: string;
+  issue_id: string;
+  identifier: string;
+}
+
 export interface IssueResponse {
   title?: string;
   url?: string;
@@ -565,6 +577,12 @@ export interface NextOutcomeResponse {
 export interface NoHopReason {
   reason: string;
   passes: number;
+}
+
+export interface Owed {
+  plan_writes: number;
+  moves: number;
+  comments: number;
 }
 
 export interface ParkRecordResponse {
@@ -1334,6 +1352,7 @@ export interface StateResponse {
   config?: ConfigResponse;
   health?: StateHealthResponse;
   workers?: State;
+  mirror?: Status;
   loop: LoopResponse;
   snapshot_age_ms: number;
   snapshot_stale: boolean;
@@ -1341,6 +1360,22 @@ export interface StateResponse {
   waits: WaitResponse[];
   pulls: PullWaitResponse[];
   supervisor_actions: SupervisorActionResponse[] | null;
+}
+
+export interface Status {
+  kind: string;
+  project: string;
+  last_pass_at?: string;
+  last_success_at?: string;
+  last_error?: string;
+  next_pass_at?: string;
+  owed: Owed;
+  missing_capabilities: string[] | null;
+  unmapped_states: Unmapped[] | null;
+  removed_from_plan: IssueRef[] | null;
+  unlisted_repositories: UnlistedRepository[] | null;
+  missing_repositories: string[] | null;
+  failures: Failure[] | null;
 }
 
 export interface Summary {
@@ -1524,10 +1559,20 @@ export interface Tokens {
   uncached: number;
 }
 
+export interface UnlistedRepository {
+  plan_key: string;
+  repository: string;
+}
+
 export interface Unmanaged {
   name: string;
   since: string;
   state?: string;
+}
+
+export interface Unmapped {
+  plan_key: string;
+  state: string;
 }
 
 export interface UsageWindowAmountResponse {
