@@ -11,14 +11,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
 
 // SupportedVersion is the newest plan graph schema version this package
-// reads. Version 1 is still read. Version 2 adds the optional story
-// fields release, review, approved_by, and approved_at.
-const SupportedVersion = 2
+// reads. Versions 1 and 2 are still read. Version 2 adds the optional story
+// fields release, review, approved_by, and approved_at. Version 3 adds each
+// story's state, derived by the plan validator from the store's signed
+// decision records: only a story whose state is approved may run, a ui
+// story included.
+const SupportedVersion = 3
 
 // Review gates a story can carry.
 const (
@@ -80,6 +84,34 @@ type Node struct {
 	// Repository names the configured repository a story runs in.
 	// Version 2, stories only, optional: absent means the default.
 	Repository string `json:"repository,omitempty"`
+
+	// Version 3, stories only: the story's state, why it has it, its chain
+	// of replacements from the first story to the last, and the decision
+	// records that count for it.
+	State       string     `json:"state,omitempty"`
+	StateReason string     `json:"state_reason,omitempty"`
+	Lineage     []string   `json:"lineage,omitempty"`
+	Decisions   []Decision `json:"decisions,omitempty"`
+}
+
+// Story states of graph version 3.
+const (
+	StateDelivered     = "delivered"
+	StateCancelled     = "cancelled"
+	StateRetired       = "retired"
+	StateNeedsRevision = "needs_revision"
+	StateApproved      = "approved"
+	StateDraft         = "draft"
+)
+
+// Decision is one signed decision record that counts for a story.
+type Decision struct {
+	Path     string `json:"path"`
+	Decision string `json:"decision"`
+	By       string `json:"by"`
+	Commit   string `json:"commit"`
+	Digest   string `json:"digest"`
+	Reason   string `json:"reason,omitempty"`
 }
 
 // Approver names the person who approved a story.
@@ -92,9 +124,11 @@ type Approver struct {
 func (n Node) Released() bool { return n.Release != nil && *n.Release }
 
 // builtUnapproved reports whether the node is a ui story that covers a
-// requirement. Such a story syncs and is released without an approval.
+// requirement. Before graph version 3 such a story syncs and is released
+// without an approval. From version 3 on, a ui story's signed approval
+// covers its pinned prototype, and it needs one like any other story.
 func (n Node) builtUnapproved() bool {
-	return n.Kind == KindStory && n.Review == ReviewUI && len(n.Covers) > 0
+	return n.State == "" && n.Kind == KindStory && n.Review == ReviewUI && len(n.Covers) > 0
 }
 
 // synced reports whether a sync writes the node's issue: it is approved,
@@ -227,6 +261,39 @@ func (g Graph) checkVersion2(where string, n Node) []string {
 	return problems
 }
 
+var states = []string{StateDelivered, StateCancelled, StateRetired, StateNeedsRevision, StateApproved, StateDraft}
+
+// checkVersion3 checks the version 3 story fields: every story of a
+// version 3 graph has a known state, and its approval agrees with it.
+func (g Graph) checkVersion3(where string, n Node) []string {
+	set := n.State != "" || n.StateReason != "" || n.Lineage != nil || n.Decisions != nil
+	if g.SchemaVersion < 3 {
+		if set {
+			return []string{where + ": state, state_reason, lineage, and decisions need schema_version 3"}
+		}
+		return nil
+	}
+	if n.Kind != KindStory {
+		if set {
+			return []string{where + ": state, state_reason, lineage, and decisions are for stories only"}
+		}
+		return nil
+	}
+	var problems []string
+	if !slices.Contains(states, n.State) {
+		problems = append(problems, fmt.Sprintf("%s: state %q is not one of %s", where, n.State, strings.Join(states, ", ")))
+	}
+	if (n.State == StateApproved) != (n.Approval == ApprovalApproved) {
+		problems = append(problems, fmt.Sprintf("%s: approval %q disagrees with state %q", where, n.Approval, n.State))
+	}
+	for i, d := range n.Decisions {
+		if d.Decision != "approve" && d.Decision != "withdraw" && d.Decision != "cancel" {
+			problems = append(problems, fmt.Sprintf("%s: decisions[%d]: decision %q is not approve, withdraw, or cancel", where, i, d.Decision))
+		}
+	}
+	return problems
+}
+
 func (g Graph) check() []string {
 	var problems []string
 	if !digestPattern.MatchString(g.SourceDigest) {
@@ -268,6 +335,7 @@ func (g Graph) check() []string {
 			problems = append(problems, where+": covers and acceptance_criteria must be lists")
 		}
 		problems = append(problems, g.checkVersion2(where, n)...)
+		problems = append(problems, g.checkVersion3(where, n)...)
 	}
 	for i, e := range g.Parents {
 		for _, key := range []string{e.Child, e.Parent} {

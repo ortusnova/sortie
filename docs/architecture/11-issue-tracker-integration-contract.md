@@ -132,6 +132,7 @@ The following tracker adapters ship today:
 - Jira, over the Atlassian REST API.
 - Linear, over its GraphQL API.
 - GitHub, Gitea, and GitLab, each over its own REST API. On a forge the tracker role and the source-control role share one integration, so the same credential and host serve both. See ADR-0016.
+- Plan store (`plan-store`), over the plan graph a configured command prints (§11.6.5). It is the tracker of a Sortie that runs with none.
 
 Every orchestrator comment reaches an adapter through `comment_issue`, as the public rendering of an event delivered to the `tracker_comment` destination (§11.5). The per-adapter `comment_issue` notes below describe how that text is posted.
 
@@ -295,6 +296,16 @@ The GitHub adapter targets the REST API (plus the search endpoint) at `tracker.e
 - `remove_label` reads the issue's labels and deletes each matching stored spelling by name through the issue-label delete route. That route answers 404 both for a label that is already gone and for a missing issue, so a 404 is settled by a read of the issue's labels, which itself returns `tracker_not_found` for a missing issue.
 
 **Operator query filter.** `tracker.query_filter` (Section 5.3.1) is a raw GitHub search-qualifier fragment appended after the adapter's own `repo:`, `type:issue`, and `state:open` qualifiers. It merges into the search-endpoint candidate fetch when non-empty (an empty filter keeps candidate fetches on the plain issues-list route) and never into the closed-issue search `fetch_issues_by_states` performs for terminal-state matching, so an operator filter never hides a terminal issue from that lookup.
+
+#### 11.6.5 Plan store adapter
+
+The plan store adapter reads the plan graph (version 3) that the workflow's `graph_command` prints, at each candidate fetch, and serves its stories as issues. The plan validator derives each story's state from the spec store's signed decision records; the adapter never derives one. A story's ID is its plan key, and its identifier the plan key with `/` written as `--`.
+
+- `fetch_candidate_issues` runs the command and decodes the graph. A command that fails or times out, a graph that does not decode, and a graph before version 3 return an error, so nothing is dispatched until a later fetch succeeds. The other reads use the last graph read.
+- A story reads in `tracker.release_state` while its graph `state` is `approved`, and then in the state Sortie last moved it to; in `backlog_state` as `draft` or `needs_revision`; in `cancel_state` as `retired` or `cancelled`; and in `done_state` as `delivered`. A withdrawal therefore leaves the active states at the next fetch, and reconciliation stops the run.
+- Its blockers are the graph's `blocks` edges, each with its plan key and its state.
+- `transition_issue`, `comment_issue`, `add_label` and `remove_label` write to the adapter's live state file, which survives a restart; the labels go through the shared label mechanism. A transition to `backlog_state` or `cancel_state` returns `tracker_payload_error`: a pull-back or a cancel is a person's decision, recorded in the store.
+- It implements `PlanKeyFinder`, with each story's ID as its plan key, and declares no write capability: there is nothing to sync into it.
 
 ### 11.7 Optional Write Capabilities
 

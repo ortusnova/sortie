@@ -182,7 +182,7 @@ tracker:
 
 | Field             | Type            | Required                  | Default         | Dynamic Reload                     | Description                                                                                                                                                                                     |
 | ----------------- | --------------- | ------------------------- | --------------- | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `kind`            | string          | **Yes** (for dispatch)    | _(none)_        | Requires restart                   | Adapter identifier. Supported: `jira`, `github`, `linear`, `gitea`, `gitlab`, `file`. Additional adapters are registered separately.                                                            |
+| `kind`            | string          | **Yes** (for dispatch)    | _(none)_        | Requires restart                   | Adapter identifier. Supported: `jira`, `github`, `linear`, `gitea`, `gitlab`, `file`, `plan-store`. Additional adapters are registered separately.                                                            |
 | `endpoint`        | string          | Adapter-defined           | Adapter-defined | Requires restart                   | Tracker API endpoint URL. Supports `$VAR` indirection: if the value starts with `$`, it is expanded via `os.ExpandEnv`.                                                                         |
 | `api_key`         | string          | When adapter requires it  | _(none)_        | Requires restart                   | API authentication token. May be a literal or `$VAR_NAME`. If `$VAR_NAME` resolves to empty, treated as missing. The `jira`, `github`, `linear`, `gitea`, and `gitlab` adapters require this field; `file` does not. Full env expansion applied (`$VAR` at any position). |
 | `project`         | string          | When adapter requires it  | _(none)_        | Requires restart                   | Project identifier. Interpretation is adapter-defined: Jira project key, GitHub or Gitea `owner/repo`, GitLab namespace path (`group/project`) or numeric project ID, or Linear team key (e.g., `ENG`). Supports `$VAR` indirection: if the value starts with `$`, it is expanded via `os.ExpandEnv`. |
@@ -443,6 +443,42 @@ Four prompt-template variables (see [Section 5.2](#52-template-input-variables))
   | `story_type` | string | With `epic_type`     | Project task type that a plan story becomes. |
 
   Set both task types or neither. The adapter resolves them when it starts and fails, listing the project's task types, when one is missing. Without them the adapter reads and writes as before and a plan write fails. See [the Huly adapter notes](huly-adapter-notes.md) for creating the task types.
+
+
+**Plan store (`kind: plan-store`):**
+
+The plan itself is the tracker: Sortie reads its stories from the plan graph a command prints, and runs with no issue tracker at all. The plan validator derives each story's state from the spec store's signed decision records and prints a version 3 graph (see [Plan graph version 3](#46-plan-sync-sortie-plan-sync)); Sortie never derives a state.
+
+```yaml
+tracker:
+  kind: plan-store
+  active_states: [Todo, In Progress, Human Review]
+  terminal_states: [Done, Canceled]
+  in_progress_state: In Progress
+  handoff_state: Human Review
+  release_state: Todo
+  backlog_state: Backlog
+  cancel_state: Canceled
+  done_state: Done
+plan-store:
+  graph_command: [planlib, graph, --store, /srv/specs, --repository, "sortie=ortusnova/sortie"]
+  state_file: /var/lib/sortie/plan-store.json
+```
+
+The `plan-store` extension block, at the top level of the front matter, holds:
+
+| Field                | Type            | Required | Description |
+|----------------------|-----------------|----------|-------------|
+| `graph_command`      | list of strings | **Yes**  | The command and its arguments; it prints the plan graph as JSON on standard output. It runs at each candidate fetch. A command that fails, times out, or prints anything but a version 3 graph fails the fetch, so no story is dispatched until a later run succeeds. Fetching the store is the command's work. |
+| `state_file`         | string          | **Yes**  | The file that keeps what Sortie writes while it runs a story: its workflow state, its comments and its labels. It survives a restart and can be deleted: the graph says again which stories may run. |
+| `command_timeout_ms` | integer         | No       | The bound of one run of the command. Default 120000. |
+
+- A story's ID is its plan key, and its identifier is the plan key with `/` written as `--`, for example `repo-declared-egress--kit-credential-egress-rework`.
+- A story reads in `release_state` while the graph's `state` is `approved`, and then in the state Sortie last moved it to. A `draft` or `needs_revision` story reads in `backlog_state`, a `retired` or `cancelled` one in `cancel_state`, a `delivered` one in `done_state`. So a withdrawal leaves the active states at the next fetch, and reconciliation stops the story's run.
+- The stories that block a story are the graph's `blocks` edges, each with its plan key and its state.
+- A story carries the label `sortie-review:<review>` and, when its node names one, `sortie-repository:<name>`, and the labels Sortie writes.
+- A move to `backlog_state` or `cancel_state` is refused with `tracker_payload_error`: a pull-back or a cancel is a person's decision, made with a signed record in the spec store.
+- `release_state`, `backlog_state`, `cancel_state` and `done_state` must be set.
 
 ---
 
@@ -6324,6 +6360,8 @@ The orchestrator forwards the entire sub-object to the matching adapter without 
 - `approved_by` and `approved_at` are written to the tracker when its adapter declares `approval_fields` (Huly does). Otherwise the preview lists `approval_fields_unsupported` under `unsupported`, and the rest of the sync still applies.
 
 A version 1 graph, or plan control off, releases nothing, writes no labels or approvers, and creates issues where the tracker puts new ones.
+
+**Plan graph version 3.** Sortie also reads plan graph version 3. It adds four story fields, which every story of a version 3 graph carries: `state` (`delivered`, `cancelled`, `retired`, `needs_revision`, `approved` or `draft`), derived by the plan validator from the spec store's signed decision records and the forge; `state_reason`; `lineage`, the plan keys of the story's chain of replacements; and `decisions`, the records that count (`path`, `decision`, `by`, `commit`, `digest`, optional `reason`). A story's `approval` must agree with its `state`. In a version 3 graph a `review: ui` story is synced and released only when it is approved, like any other story: its signed approval covers its pinned prototype. The `plan-store` tracker kind reads version 3 graphs only.
 
 With any version 2 graph, plan control on or off, a story whose node names a `repository` keeps exactly one label `sortie-repository:<name>`, and a story that names none keeps no such label. The name must be listed in the workflow's `environment.remote.repositories`: the preview lists any other under `unlisted_repositories`, and the apply refuses with `tracker_payload_error` before the first write. When the workflow lists `repositories` and names no `default_repository`, every story must name one, in a graph of either version: the preview lists the plan key of each story that names none under `missing_repositories`, and the apply refuses in the same way, naming those plan keys. See [Several repositories](#several-repositories).
 
