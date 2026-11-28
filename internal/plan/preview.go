@@ -204,6 +204,10 @@ type Preview struct {
 	UnlistedRepositories []UnlistedRepository       `json:"unlisted_repositories"`
 	MissingRepositories  []string                   `json:"missing_repositories"`
 
+	// Moves and Skipped are set by [ComputeMirror] only.
+	Moves   []MoveOp                         `json:"moves,omitempty"`
+	Skipped map[registry.WriteCapability]int `json:"skipped,omitempty"`
+
 	graph    Graph
 	existing map[string]domain.PlanIssue
 }
@@ -211,7 +215,7 @@ type Preview struct {
 // Writes is the number of tracker writes an apply of p makes.
 func (p Preview) Writes() int {
 	return len(p.Creates) + len(p.Updates) + len(p.Parents) + len(p.RelationsAdded) + len(p.RelationsRemoved) +
-		len(p.Releases) + len(p.Labels) + len(p.Approvals)
+		len(p.Releases) + len(p.Labels) + len(p.Approvals) + len(p.Moves)
 }
 
 // ComputePreview reads the tracker's plan-keyed issues and compares them
@@ -230,6 +234,11 @@ func ComputePreview(ctx context.Context, g Graph, t Tracker) (Preview, error) {
 }
 
 func diff(g Graph, t Tracker, issues []domain.PlanIssue) Preview {
+	return diffMode(g, t, issues, nil)
+}
+
+// diffMode is the diff of plan sync, or of a mirror when m is not nil.
+func diffMode(g Graph, t Tracker, issues []domain.PlanIssue, m *mirrorMode) Preview {
 	p := Preview{
 		SourceDigest:         g.SourceDigest,
 		TrackerDigest:        TrackerDigest(issues),
@@ -273,7 +282,7 @@ func diff(g Graph, t Tracker, issues []domain.PlanIssue) Preview {
 	approved := map[string]Node{}
 	for _, n := range g.Nodes {
 		inGraph[n.PlanKey] = true
-		if n.synced() {
+		if n.synced() || m != nil {
 			approved[n.PlanKey] = n
 		}
 	}
@@ -323,24 +332,39 @@ func diff(g Graph, t Tracker, issues []domain.PlanIssue) Preview {
 			}
 		}
 		issue, ok := p.existing[n.PlanKey]
-		if planControl && n.Kind == KindStory {
+		if (planControl || m != nil) && n.Kind == KindStory {
 			if !approvals && n.ApprovedBy != nil {
 				approvalsSkipped = true
 			}
-			p.planOps(n, issue, ok, release, backlog, approvals)
+			if m != nil {
+				p.storyOps(n, issue, ok, approvals)
+			} else {
+				p.planOps(n, issue, ok, release, backlog, approvals)
+			}
 		}
 		if n.Kind == KindStory && n.Repository == "" && requiresRepository {
 			p.MissingRepositories = append(p.MissingRepositories, n.PlanKey)
+			if m != nil {
+				p.repositoryOp(t, n, issue, ok, true)
+			}
 		} else if n.Kind == KindStory && g.SchemaVersion >= 2 {
-			p.repositoryOp(t, n, issue, ok)
+			p.repositoryOp(t, n, issue, ok, m != nil)
 		}
 		if !ok {
 			op := CreateOp{PlanKey: n.PlanKey, Kind: n.Kind, Title: strings.TrimSpace(n.Title), ParentKey: parentKey}
-			if planControl {
+			switch {
+			case m != nil:
+				op.State = m.targets[n.PlanKey]
+			case planControl:
 				op.State = backlog
 			}
 			p.Creates = append(p.Creates, op)
 			continue
+		}
+		if m != nil {
+			if to, has := m.targets[n.PlanKey]; has && !strings.EqualFold(issue.State, to) {
+				p.Moves = append(p.Moves, MoveOp{IssueRef: IssueRef{PlanKey: n.PlanKey, IssueID: issue.ID, Identifier: issue.Identifier}, From: issue.State, To: to})
+			}
 		}
 		ref := IssueRef{PlanKey: n.PlanKey, IssueID: issue.ID, Identifier: issue.Identifier}
 		var fields []string
@@ -453,6 +477,16 @@ func (p *Preview) planOps(n Node, issue domain.PlanIssue, exists bool, release, 
 	if n.releases() && (!exists || strings.EqualFold(issue.State, backlog)) {
 		p.Releases = append(p.Releases, ReleaseOp{PlanKey: n.PlanKey, IssueID: id, Identifier: issue.Identifier, To: release})
 	}
+	p.storyOps(n, issue, exists, approvals)
+}
+
+// storyOps adds the operations that keep a story's review label and its
+// approver.
+func (p *Preview) storyOps(n Node, issue domain.PlanIssue, exists bool, approvals bool) {
+	id := ""
+	if exists {
+		id = issue.ID
+	}
 	if n.Review != "" {
 		want := ReviewLabelPrefix + n.Review
 		op := LabelOp{PlanKey: n.PlanKey, IssueID: id, Remove: []string{}}
@@ -525,11 +559,14 @@ func TrackerDigest(issues []domain.PlanIssue) string {
 
 // repositoryOp keeps a story's one repository label: the label of the
 // repository the node names, and none when it names none. A name the
-// workflow does not list is recorded in UnlistedRepositories instead.
-func (p *Preview) repositoryOp(t Tracker, n Node, issue domain.PlanIssue, exists bool) {
+// workflow does not list is recorded in UnlistedRepositories instead, and
+// labelled anyway when labelUnlisted holds, as a mirror does.
+func (p *Preview) repositoryOp(t Tracker, n Node, issue domain.PlanIssue, exists, labelUnlisted bool) {
 	if n.Repository != "" && t.Repositories != nil && !slices.Contains(t.Repositories(), n.Repository) {
 		p.UnlistedRepositories = append(p.UnlistedRepositories, UnlistedRepository{PlanKey: n.PlanKey, Repository: n.Repository})
-		return
+		if !labelUnlisted {
+			return
+		}
 	}
 	id := ""
 	if exists {
