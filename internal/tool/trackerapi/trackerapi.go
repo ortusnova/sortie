@@ -306,14 +306,14 @@ func (t *TrackerAPITool) transitionIssue(ctx context.Context, issueID, targetSta
 
 // isInProject is a defense-in-depth check using identifier prefix.
 // It is NOT the primary access control; the TrackerAdapter's own
-// project scoping (JQL filter, API endpoint) is the primary control.
-// This check catches edge cases where an agent passes an issue ID
-// from another project that the API key happens to have access to.
+// project scoping (its query filter, its API endpoint) is the primary
+// control. This check catches edge cases where an agent passes an issue
+// ID from another project that the API key happens to have access to.
 //
-// Behavior by tracker kind:
-//   - Jira/Linear (PROJ-123 format): extracts prefix, compares with project
-//   - File adapter (arbitrary format): identifiers without "-" pass (trusted)
-//   - GitHub (future, numeric IDs): no "-", passes (adapter is already scoped)
+// Behavior by identifier format:
+//   - PROJ-123: extracts the prefix and compares it with the project
+//   - no "-" (arbitrary or numeric IDs): passes; the adapter is already
+//     scoped
 //
 // When project is empty, all identifiers pass (no scoping configured).
 func (t *TrackerAPITool) isInProject(identifier string) bool {

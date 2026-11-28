@@ -2301,10 +2301,10 @@ const descriptionReadTimeout = 15 * time.Second
 
 // withDescription returns issue with its description read from the
 // tracker when the candidate carries none. Some adapters leave descriptions
-// out of candidate reads (Huly reads each one from its collaborator
-// service), and a prompt rendered from such a candidate gives the agent the
-// title alone. A failed read keeps the candidate and logs a warning, so the
-// run still starts.
+// out of candidate reads (a tracker may serve each description from a
+// separate service), and a prompt rendered from such a candidate gives
+// the agent the title alone. A failed read keeps the candidate and logs
+// a warning, so the run still starts.
 func withDescription(ctx context.Context, issue domain.Issue, tracker domain.TrackerAdapter, logger *slog.Logger) domain.Issue {
 	if issue.Description != "" || tracker == nil || issue.ID == "" {
 		return issue
