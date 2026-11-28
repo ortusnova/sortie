@@ -89,3 +89,17 @@ func TestMirror_NoChangeMaySharePermittedStates(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateFrontMatter_TheMirrorsKindBlockIsKnown(t *testing.T) {
+	t.Parallel()
+	raw := map[string]any{
+		"tracker": map[string]any{"kind": "file"},
+		"mirror":  map[string]any{"kind": "acme", "project": "MIR", "backlog_stat": "Backlog"},
+		"acme":    map[string]any{"workspace": "w"},
+	}
+	cfg := ServiceConfig{Tracker: TrackerConfig{Kind: "file"}, Mirror: &TrackerConfig{Kind: "acme"}}
+	warnings := ValidateFrontMatter(raw, cfg)
+	if len(warnings) != 1 || warnings[0].Check != "unknown_sub_key" || warnings[0].Field != "mirror.backlog_stat" {
+		t.Fatalf("warnings = %+v, want only the mirror's misspelt field", warnings)
+	}
+}

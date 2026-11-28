@@ -40,35 +40,41 @@ type SectionSchema struct {
 	AllowDynamicKeys        bool       // skip all sub-key name and type validation (map-of-maps sections)
 }
 
+// trackerSection is the schema of tracker:, and of mirror:, which has its
+// fields.
+var trackerSection = SectionSchema{
+	Fields: []FieldDef{
+		{Name: "kind", Type: FieldString},
+		{Name: "endpoint", Type: FieldString},
+		{Name: "api_key", Type: FieldString},
+		{Name: "project", Type: FieldString},
+		{Name: "active_states", Type: FieldStringList},
+		{Name: "terminal_states", Type: FieldStringList},
+		{Name: "query_filter", Type: FieldString},
+		{Name: "handoff_state", Type: FieldString},
+		{Name: "handoff_evidence", Type: FieldString},
+		{Name: "no_change_state", Type: FieldString},
+		{Name: "in_progress_state", Type: FieldString},
+		{Name: "release_state", Type: FieldString},
+		{Name: "backlog_state", Type: FieldString},
+		{Name: "cancel_state", Type: FieldString},
+		{Name: "done_state", Type: FieldString},
+		{Name: "api_version", Type: FieldString},
+		{Name: "comments", Type: FieldMap, Nested: []FieldDef{
+			{Name: "on_dispatch", Type: FieldBool},
+			{Name: "on_completion", Type: FieldBool},
+			{Name: "on_failure", Type: FieldBool},
+		}},
+	},
+	AllowAdapterPassthrough: true,
+}
+
 // knownFieldsRegistry enumerates the known sub-keys for each top-level
 // config section.
 var knownFieldsRegistry = map[string]SectionSchema{
-	"tracker": {
-		Fields: []FieldDef{
-			{Name: "kind", Type: FieldString},
-			{Name: "endpoint", Type: FieldString},
-			{Name: "api_key", Type: FieldString},
-			{Name: "project", Type: FieldString},
-			{Name: "active_states", Type: FieldStringList},
-			{Name: "terminal_states", Type: FieldStringList},
-			{Name: "query_filter", Type: FieldString},
-			{Name: "handoff_state", Type: FieldString},
-			{Name: "handoff_evidence", Type: FieldString},
-			{Name: "no_change_state", Type: FieldString},
-			{Name: "in_progress_state", Type: FieldString},
-			{Name: "release_state", Type: FieldString},
-			{Name: "backlog_state", Type: FieldString},
-			{Name: "cancel_state", Type: FieldString},
-			{Name: "done_state", Type: FieldString},
-			{Name: "api_version", Type: FieldString},
-			{Name: "comments", Type: FieldMap, Nested: []FieldDef{
-				{Name: "on_dispatch", Type: FieldBool},
-				{Name: "on_completion", Type: FieldBool},
-				{Name: "on_failure", Type: FieldBool},
-			}},
-		},
-		AllowAdapterPassthrough: true,
-	},
+	"tracker": trackerSection,
+	// A mirror has the fields of tracker.
+	"mirror": trackerSection,
 	"polling": {
 		Fields: []FieldDef{
 			{Name: "interval_ms", Type: FieldInt},
@@ -208,6 +214,11 @@ func ValidateFrontMatter(raw map[string]any, cfg ServiceConfig) []FrontMatterWar
 	}
 	if cfg.Tracker.Kind != "" {
 		recognized[cfg.Tracker.Kind] = true
+	}
+	// A mirror's kind reads its adapter settings from the top-level block
+	// named for it, as the tracker's does.
+	if cfg.Mirror != nil && cfg.Mirror.Kind != "" {
+		recognized[cfg.Mirror.Kind] = true
 	}
 	if cfg.Agent.Kind != "" {
 		recognized[cfg.Agent.Kind] = true
