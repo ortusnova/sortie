@@ -60,6 +60,12 @@ type SupervisorConfig struct {
 	// take no action on the same state digest before that kind starts no
 	// session until the digest changes.
 	NoopLimit int
+
+	// StatusModel is the model a session runs on when every trigger of it
+	// is a status check (a sweep, a free slot, or a stalled reaction),
+	// passed to the agent as its model setting; empty runs every session
+	// on the agent's own model.
+	StatusModel string
 }
 
 // Enabled reports whether the workflow configures a supervisor.
@@ -98,7 +104,17 @@ func buildSupervisorConfig(raw map[string]any) (SupervisorConfig, error) {
 		return SupervisorConfig{}, &ConfigError{Field: "supervisor.prompt", Message: err.Error()}
 	}
 
+	statusModel := ""
+	if v, exists := m["status_model"]; exists && v != nil {
+		s, ok := v.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return SupervisorConfig{}, &ConfigError{Field: "supervisor.status_model", Message: "must be a non-empty string: the model of a status-check session"}
+		}
+		statusModel = strings.TrimSpace(s)
+	}
+
 	cfg := SupervisorConfig{
+		StatusModel:       statusModel,
 		Agent:             agent,
 		Prompt:            expanded,
 		SweepIntervalMS:   DefaultSupervisorSweepIntervalMS,

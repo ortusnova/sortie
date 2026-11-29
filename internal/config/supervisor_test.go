@@ -32,13 +32,15 @@ func TestSupervisorConfig(t *testing.T) {
 			section: map[string]any{
 				"agent": "codex", "prompt": "/etc/sortie/supervisor.md",
 				"sweep_interval_ms": 600000, "max_sessions_per_day": "12", "max_tokens_per_day": 500000,
-				"quiet_sweep_ms": 3600000, "noop_limit": 5,
+				"quiet_sweep_ms": 3600000, "noop_limit": 5, "status_model": " anthropic/claude-haiku ",
 			},
 			want: SupervisorConfig{
 				Agent: "codex", Prompt: "/etc/sortie/supervisor.md", SweepIntervalMS: 600000, MaxSessionsPerDay: 12, MaxTokensPerDay: 500000,
-				QuietSweepMS: 3600000, NoopLimit: 5,
+				QuietSweepMS: 3600000, NoopLimit: 5, StatusModel: "anthropic/claude-haiku",
 			},
 		},
+		{name: "an empty status model", section: map[string]any{"agent": "claude-code", "prompt": "p.md", "status_model": " "}, wantField: "supervisor.status_model"},
+		{name: "a status model that is no text", section: map[string]any{"agent": "claude-code", "prompt": "p.md", "status_model": 4}, wantField: "supervisor.status_model"},
 		{name: "not a map", section: "on", wantField: "supervisor"},
 		{name: "no agent", section: map[string]any{"prompt": "supervisor.md"}, wantField: "supervisor.agent"},
 		{name: "no prompt", section: map[string]any{"agent": "claude-code"}, wantField: "supervisor.prompt"},

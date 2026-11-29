@@ -62,7 +62,8 @@ func supervisorTriggerToMap(t SupervisorTrigger) map[string]any {
 // first trigger), "triggers" (every trigger), "state" (the digest as
 // nested maps and lists), "state_json" (the digest as indented JSON), and
 // "supervisor" (with "token" and "api_url"), then appends a section that
-// holds the token, the API URL, every trigger and the digest, so a prompt
+// holds the token, the API URL, every trigger and the digest as compact
+// JSON, so a prompt
 // that references none of them still carries them. Returns a
 // [*TemplateError] with Kind [ErrTemplateRender] on failure.
 func (t *SupervisorTemplate) Render(c SupervisorContext) (string, error) {
@@ -114,8 +115,12 @@ func (t *SupervisorTemplate) Render(c SupervisorContext) (string, error) {
 		}
 		b.WriteString("\n")
 	}
+	compact, err := json.Marshal(c.State)
+	if err != nil {
+		return "", &TemplateError{Kind: ErrTemplateRender, Source: t.source, Err: fmt.Errorf("state digest: %w", err)}
+	}
 	b.WriteString("\nState digest:\n\n```json\n")
-	b.Write(stateJSON)
+	b.Write(compact)
 	b.WriteString("\n```\n")
 	return b.String(), nil
 }

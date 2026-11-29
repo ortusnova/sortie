@@ -17,6 +17,7 @@ import (
 	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/parkanswer"
 	"github.com/sortie-ai/sortie/internal/persistence"
+	"github.com/sortie-ai/sortie/internal/registry"
 	"github.com/sortie-ai/sortie/internal/waittest"
 )
 
@@ -329,9 +330,9 @@ func TestSupervisor_StartsOnAPark(t *testing.T) {
 		"Supervisor token (send as `Authorization: Bearer <token>`): " + testSupervisorToken,
 		"Sortie API: " + testSupervisorAPI,
 		"- park ONS-7: parked: agent_blocked",
-		`"parked": [`,
-		`"issue_identifier": "ONS-7"`,
-		`"statement": "Please push the fix commit to the branch."`,
+		`"parked":[`,
+		`"issue_identifier":"ONS-7"`,
+		`"statement":"Please push the fix commit to the branch."`,
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt lacks %q:\n%s", want, prompt)
@@ -391,7 +392,7 @@ func TestSupervisor_StartsOnAnUnclassifiedStoppedFailure(t *testing.T) {
 	if !strings.Contains(prompt, "- unclassified_failure ONS-8: platform fault pf-") {
 		t.Errorf("prompt = %s, want the unclassified failure of ONS-8", prompt)
 	}
-	if !strings.Contains(prompt, `"class": "unclassified"`) {
+	if !strings.Contains(prompt, `"class":"unclassified"`) {
 		t.Errorf("prompt's digest lacks the unclassified fault:\n%s", prompt)
 	}
 }
@@ -432,7 +433,7 @@ func TestSupervisor_StartsOnAStalledReaction(t *testing.T) {
 	}
 	h.onLoop(func(context.Context) {})
 	prompt := waittest.Receive(t, h.sup.turns, "the supervisor's turn")
-	if !strings.Contains(prompt, "Started by stalled_reaction.") || !strings.Contains(prompt, `"pull_request": "owner/repo#41"`) {
+	if !strings.Contains(prompt, "Started by stalled_reaction.") || !strings.Contains(prompt, `"pull_request":"owner/repo#41"`) {
 		t.Errorf("prompt = %s, want the stalled reaction and its pull request", prompt)
 	}
 }
@@ -499,11 +500,11 @@ func TestSupervisor_FreeSlotAndALease(t *testing.T) {
 	for _, want := range []string{
 		"Started by idle_slot.",
 		"1 stories are held",
-		`"leases": [`,
-		`"holder": "supervisor"`,
-		`"evidence": "sandbox run chain-4"`,
-		`"until": "` + until.Format(time.RFC3339Nano) + `"`,
-		`"expired_at": "` + now.Format(time.RFC3339Nano) + `"`,
+		`"leases":[`,
+		`"holder":"supervisor"`,
+		`"evidence":"sandbox run chain-4"`,
+		`"until":"` + until.Format(time.RFC3339Nano) + `"`,
+		`"expired_at":"` + now.Format(time.RFC3339Nano) + `"`,
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt lacks %q:\n%s", want, prompt)
@@ -512,12 +513,73 @@ func TestSupervisor_FreeSlotAndALease(t *testing.T) {
 	h.waitEnded()
 }
 
-// The sweep starts a session every sweep interval.
+// A session whose triggers are all status checks runs on
+// supervisor.status_model; one an event started keeps the agent's model.
+func TestSupervisor_StatusChecksRunOnTheStatusModel(t *testing.T) {
+	t.Parallel()
+	const cheap = "anthropic/a-cheap-model"
+	sc := config.SupervisorConfig{StatusModel: cheap}
+	for _, tt := range []struct {
+		kinds []string
+		want  string
+	}{
+		{kinds: []string{SupervisorTriggerSweep}, want: cheap},
+		{kinds: []string{SupervisorTriggerIdleSlot, SupervisorTriggerStalledReaction, SupervisorTriggerSweep}, want: cheap},
+		{kinds: []string{SupervisorTriggerPark}},
+		{kinds: []string{SupervisorTriggerFailure}},
+		{kinds: []string{SupervisorTriggerUnclassifiedFailure}},
+		{kinds: []string{SupervisorTriggerSweep, SupervisorTriggerPark}},
+		{kinds: nil},
+	} {
+		var triggers []SupervisorTrigger
+		for _, k := range tt.kinds {
+			triggers = append(triggers, SupervisorTrigger{Kind: k})
+		}
+		if got := supervisorSessionModel(sc, triggers); got != tt.want {
+			t.Errorf("model of %v = %q, want %q", tt.kinds, got, tt.want)
+		}
+		if got := supervisorSessionModel(config.SupervisorConfig{}, triggers); got != "" {
+			t.Errorf("model of %v with no status_model = %q, want the agent's own", tt.kinds, got)
+		}
+	}
+
+	h := newSupHarness(t, func(cfg *config.ServiceConfig) { cfg.Supervisor.StatusModel = cheap })
+	h.run()
+	h.trigger(SupervisorTriggerIdleSlot, func(s *State) { s.FaultHolds["id-5"] = "pf-held" })
+	h.waitSessions(1)
+	h.park("id-7", "ONS-7")
+	h.waitSessions(2)
+	h.sup.mu.Lock()
+	defer h.sup.mu.Unlock()
+	if got := h.sup.starts[0].Settings[registry.ModelKey]; got != cheap {
+		t.Errorf("the idle_slot session's model = %v, want %s", got, cheap)
+	}
+	if got, set := h.sup.starts[1].Settings[registry.ModelKey]; set {
+		t.Errorf("the park session's model = %v, want the agent's own", got)
+	}
+}
+
+// The sweep starts a session every sweep interval while the state holds
+// something a rule could act on, and none while it holds nothing: a model
+// is not started to find that out.
 func TestSupervisor_StartsOnTheSweep(t *testing.T) {
 	t.Parallel()
 	h := newSupHarness(t, func(cfg *config.ServiceConfig) { cfg.Supervisor.SweepIntervalMS = 1 })
 	h.run()
 
+	var snap *SupervisorSnapshot
+	waittest.Until(t, func() error {
+		h.refresh()
+		if snap = h.snapshot(); snap.LastTrigger == nil || snap.LastTrigger.Kind != SupervisorTriggerSweep {
+			return fmt.Errorf("last trigger = %+v, want a sweep that came due", snap.LastTrigger)
+		}
+		return nil
+	})
+	if snap.Running != nil || snap.LastSession != nil || h.sup.sessions() != 0 {
+		t.Fatalf("a sweep of a state with nothing to act on started a session: running %+v, last %+v", snap.Running, snap.LastSession)
+	}
+
+	h.onLoop(func(context.Context) { h.o.state.FaultHolds["id-5"] = "pf-held" })
 	prompt := waittest.Receive(t, h.sup.turns, "the sweep's turn")
 	if !strings.Contains(prompt, "Started by sweep.") || !strings.Contains(prompt, "- sweep: the periodic sweep") {
 		t.Errorf("prompt = %s, want the sweep", prompt)
@@ -774,7 +836,7 @@ func TestScenario_AMergedStoryStaysParked(t *testing.T) {
 	var once sync.Once
 	results := make(chan []SupervisorResult, 1)
 	h.sup.setTurn(func(ctx context.Context, prompt string, _ func(domain.AgentEvent)) (domain.TurnResult, error) {
-		if strings.Contains(prompt, "- sweep") && strings.Contains(prompt, `"reason": "agent_blocked"`) {
+		if strings.Contains(prompt, "- sweep") && strings.Contains(prompt, `"reason":"agent_blocked"`) {
 			once.Do(func() {
 				sup := h.o.Supervisor()
 				results <- []SupervisorResult{sup.RecordMerge(ctx, "ONS-7", "o/r#12", "abc123"), sup.ReleasePark(ctx, "ONS-7")}
@@ -859,7 +921,7 @@ func TestScenario_APullRequestNobodyIsMoving(t *testing.T) {
 	var once sync.Once
 	merged := make(chan SupervisorResult, 1)
 	h.sup.setTurn(func(ctx context.Context, prompt string, _ func(domain.AgentEvent)) (domain.TurnResult, error) {
-		if strings.Contains(prompt, "- sweep") && strings.Contains(prompt, `"pull_request": "owner/repo#41"`) {
+		if strings.Contains(prompt, "- sweep") && strings.Contains(prompt, `"pull_request":"owner/repo#41"`) {
 			once.Do(func() { merged <- h.o.Supervisor().Merge(ctx, "id-41-ident") })
 		}
 		return domain.TurnResult{ExitReason: domain.EventTurnCompleted}, nil
@@ -868,9 +930,10 @@ func TestScenario_APullRequestNobodyIsMoving(t *testing.T) {
 
 	var pending []SupervisorTrigger
 	h.onLoop(func(context.Context) {
-		waiting := newReviewPendingEntry("id-41", 41)
+		waiting := readyReviewEntry("id-41", 41, "head-41")
 		waiting.CreatedAt = time.Now().Add(-31 * time.Minute)
 		h.o.state.PendingReactions[ReactionKey("id-41", ReactionKindReview)] = waiting
+		h.o.state.supervisor.readySince["owner/repo#41@head-41"] = waiting.CreatedAt
 		noteStalledReactions(h.o.state, time.Now())
 		pending = slices.Clone(h.o.state.supervisor.pending)
 	})

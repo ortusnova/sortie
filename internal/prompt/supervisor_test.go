@@ -31,7 +31,7 @@ func TestSupervisorTemplate_RenderCarriesTokenTriggerAndState(t *testing.T) {
 		"Sortie API: http://127.0.0.1:7678",
 		"- park ONS-7: agent_blocked (2026-11-03T09:00:00Z)",
 		"- sweep\n",
-		`"issue_identifier": "ONS-7"`,
+		"```json\n{\"parked\":[{\"issue_identifier\":\"ONS-7\"}]}\n```",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("rendered prompt lacks %q:\n%s", want, got)
