@@ -194,3 +194,20 @@ func TestPlanJudge_RetryLaneUsesTheJudge(t *testing.T) {
 		t.Error("claim kept, want released as for any blocked retry")
 	}
 }
+
+// A blocker its tracker proves delivered, such as a story the plan graph
+// reads delivered, satisfies its dependents without a merge record of
+// Sortie's own; a cancelled one still does not.
+func TestPlanJudge_ADeliveredBlockerIsSatisfied(t *testing.T) {
+	t.Parallel()
+	j := NewPlanJudge(context.Background(), &fakeSatisfaction{}, "Canceled", "Done", nil)
+	if got := j.Unsatisfied(domain.BlockerRef{ID: "a/x", PlanKey: "a/x", State: "Done", Delivered: true}, planTerminal); got != "" {
+		t.Errorf("delivered blocker: %q, want satisfied", got)
+	}
+	if got := j.Unsatisfied(domain.BlockerRef{ID: "a/y", PlanKey: "a/y", State: "Done"}, planTerminal); got != BlockerAwaitingMerge {
+		t.Errorf("done blocker without a record: %q, want %q", got, BlockerAwaitingMerge)
+	}
+	if got := j.Unsatisfied(domain.BlockerRef{ID: "a/z", PlanKey: "a/z", State: "Canceled", Delivered: true}, planTerminal); got != BlockerCanceled {
+		t.Errorf("cancelled blocker: %q, want %q", got, BlockerCanceled)
+	}
+}

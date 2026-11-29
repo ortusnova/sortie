@@ -115,6 +115,13 @@ type BlockerRef struct {
 	// Labels are the blocker's labels, lowercase, set by adapters that
 	// read them with the blocker. Nil when the adapter reads none.
 	Labels []string
+
+	// Delivered reports that the blocker's work is delivered as a fact
+	// the adapter's source proves, such as a plan graph whose validator
+	// checked the merge against the forge. It satisfies the blocker's
+	// dependents under plan control as Sortie's own merge record does.
+	// False for every adapter that cannot prove one.
+	Delivered bool
 }
 
 // ParentRef identifies the parent issue for a sub-task.

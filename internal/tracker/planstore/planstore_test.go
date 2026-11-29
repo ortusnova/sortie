@@ -202,8 +202,8 @@ func TestBlockersCarryTheirStates(t *testing.T) {
 		t.Fatalf("candidates = %+v", got)
 	}
 	b := got[0].BlockedBy[0]
-	if b.ID != "billing/a" || b.PlanKey != "billing/a" || b.State != "Done" {
-		t.Errorf("blocker = %+v", b)
+	if b.ID != "billing/a" || b.PlanKey != "billing/a" || b.State != "Done" || !b.Delivered {
+		t.Errorf("blocker = %+v, want billing/a done and delivered", b)
 	}
 }
 

@@ -313,7 +313,8 @@ func (a *Adapter) issueOf(st domain.TrackerStates, live *liveState, n plan.Node,
 		if err != nil {
 			return domain.Issue{}, err
 		}
-		iss.BlockedBy = append(iss.BlockedBy, domain.BlockerRef{ID: key, Identifier: Identifier(key), State: bs, PlanKey: key})
+		iss.BlockedBy = append(iss.BlockedBy, domain.BlockerRef{ID: key, Identifier: Identifier(key), State: bs, PlanKey: key,
+			Delivered: b.State == plan.StateDelivered})
 	}
 	if withComments {
 		iss.Comments = commentsOf(live.Issues[n.PlanKey])

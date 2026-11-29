@@ -271,7 +271,7 @@ tracker:
 
 **Blockers under plan control.** With plan control on, a blocker lets the issues it blocks start only as follows. Without plan control, any blocker in a terminal state does, as before.
 
-- A blocker with a plan key counts only when Sortie's own records show that its pull request merged (merge completion latched the merge commit), or that a no-change claim of its run was confirmed. Its tracker state alone never counts, so a card moved to `Done` by hand keeps its dependents waiting, logged as `awaiting_merge_record`. A merged pull request counts as reviewed even when the forge required no review.
+- A blocker with a plan key counts only when Sortie's own records show that its pull request merged (merge completion latched the merge commit), or that a no-change claim of its run was confirmed. Its tracker state alone never counts, so a card moved to `Done` by hand keeps its dependents waiting, logged as `awaiting_merge_record`. A blocker its tracker proves delivered also counts: under `plan-store`, a story the plan graph reads `delivered`, which the plan validator checked against the forge (its `delivered_by` pull requests, or one from its own branch, merged). A merged pull request counts as reviewed even when the forge required no review.
 - A blocker without a plan key counts only in `done_state`.
 - A blocker another Sortie runs counts only in `done_state`, plan key or not. That is a blocker whose repository this Sortie does not dispatch: its workspace was seeded from a repository that is closed to dispatch or no longer listed, or, with no seeded workspace, its `sortie-repository:<name>` label names such a repository, or it names none and `environment.remote` sets no `default_repository` (see [Two Sorties over one tracker project](#two-sorties-over-one-tracker-project)). The Sortie that runs it records its merge before moving it to done, and this Sortie holds no record of that merge. A blocker in a repository this Sortie dispatches keeps the merge rule above.
 - A blocker in `cancel_state`, or whose state Sortie cannot read, never counts.
@@ -477,7 +477,7 @@ The `plan-store` extension block, at the top level of the front matter, holds:
 
 - A story's ID is its plan key, and its identifier is the plan key with `/` written as `--`, for example `repo-declared-egress--kit-credential-egress-rework`.
 - A story reads in `release_state` while the graph's `state` is `approved`, and then in the state Sortie last moved it to. A `draft` or `needs_revision` story reads in `backlog_state`, a `retired` or `cancelled` one in `cancel_state`, a `delivered` one in `done_state`. So a withdrawal leaves the active states at the next fetch, and reconciliation stops the story's run.
-- The stories that block a story are the graph's `blocks` edges, each with its plan key and its state.
+- The stories that block a story are the graph's `blocks` edges, each with its plan key and its state. A blocker the graph reads `delivered` satisfies its dependents under plan control without a merge record of Sortie's own.
 - A story carries the label `sortie-review:<review>` and, when its node names one, `sortie-repository:<name>`, and the labels Sortie writes.
 - A move to `backlog_state` or `cancel_state` is refused with `tracker_payload_error`: a pull-back or a cancel is a person's decision, made with a signed record in the spec store.
 - `release_state`, `backlog_state`, `cancel_state` and `done_state` must be set.

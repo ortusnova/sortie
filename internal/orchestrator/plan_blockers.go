@@ -55,7 +55,8 @@ func (terminalJudge) Unsatisfied(b domain.BlockerRef, terminalSet map[string]str
 
 // PlanJudge applies the plan-control rule. A blocker with a plan key is
 // satisfied only by Sortie's own durable record of a merge or of a
-// confirmed no-change claim. A blocker without one, or one another Sortie
+// confirmed no-change claim, or by a delivery its tracker proves
+// ([domain.BlockerRef.Delivered]). A blocker without one, or one another Sortie
 // runs, is satisfied only by the done state. A cancelled blocker never is.
 type PlanJudge struct {
 	CancelState string
@@ -194,7 +195,7 @@ func (j *PlanJudge) Unsatisfied(b domain.BlockerRef, terminalSet map[string]stru
 		}
 		return BlockerNotDone
 	}
-	if b.ID != "" && j.satisfied(b.ID, 0) {
+	if b.Delivered || (b.ID != "" && j.satisfied(b.ID, 0)) {
 		return ""
 	}
 	if b.ID != "" && j.has(b.ID, persistence.PlanSatisfactionUnverified) {
