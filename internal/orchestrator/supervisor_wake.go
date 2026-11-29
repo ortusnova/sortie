@@ -305,3 +305,69 @@ func observeSupervisorWake(state *State, now time.Time) supervisorWake {
 func supervisorStateDigest(state *State, now time.Time) string {
 	return observeSupervisorWake(state, now).digest()
 }
+
+// hasWork reports whether w holds anything a supervisor rule could act on
+// now: a park, a held story whose hold no question for a person covers, an
+// expired lease, a pull request that conflicts or waited ready past
+// supervisorReadyAge, or a fault that holds stories and waits on no
+// person. A sweep starts no session without it: a state where everything
+// waits on a run, a check or a person gives a session nothing to do.
+func (w supervisorWake) hasWork(state *State) bool {
+	if len(w.Parked) > 0 {
+		return true
+	}
+	waiting := make(map[string]struct{}, len(w.Questions))
+	for _, q := range w.Questions {
+		waiting[q.FaultID] = struct{}{}
+	}
+	for _, h := range w.Held {
+		if fault, ok := state.FaultHolds[h.IssueID]; ok && h.Reason == "platform_fault: "+fault {
+			if _, person := waiting[fault]; person {
+				continue
+			}
+		}
+		return true
+	}
+	for _, l := range w.Leases {
+		if l.Expired {
+			return true
+		}
+	}
+	for _, p := range w.Pulls {
+		if p.State == wakePullConflicting || p.Old {
+			return true
+		}
+	}
+	for _, f := range w.Faults {
+		if _, person := waiting[f.ID]; !person && len(f.Stories) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// changedSince names the members of w that differ from last, in a fixed
+// order; every member when last is nil.
+func (w supervisorWake) changedSince(last *supervisorWake) []string {
+	type member struct {
+		name      string
+		now, then any
+	}
+	var prev supervisorWake
+	if last != nil {
+		prev = *last
+	}
+	members := []member{
+		{"held", w.Held, prev.Held}, {"leases", w.Leases, prev.Leases}, {"parked", w.Parked, prev.Parked},
+		{"pulls", w.Pulls, prev.Pulls}, {"faults", w.Faults, prev.Faults}, {"questions", w.Questions, prev.Questions},
+	}
+	changed := []string{}
+	for _, m := range members {
+		a, _ := json.Marshal(m.now)
+		b, _ := json.Marshal(m.then)
+		if last == nil || string(a) != string(b) {
+			changed = append(changed, m.name)
+		}
+	}
+	return changed
+}

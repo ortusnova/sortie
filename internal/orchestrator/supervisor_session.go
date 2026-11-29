@@ -18,6 +18,7 @@ import (
 	"github.com/sortie-ai/sortie/internal/persistence"
 	"github.com/sortie-ai/sortie/internal/prompt"
 	"github.com/sortie-ai/sortie/internal/redact"
+	"github.com/sortie-ai/sortie/internal/registry"
 )
 
 // What starts a supervisor session.
@@ -188,6 +189,34 @@ type supervisorState struct {
 	// states came between, until supervisorIdleSeenFor has passed: the
 	// supervisor already found nothing to do there.
 	idleSeen map[string]time.Time
+	// lastWake is the wake state the last session started on, nil before
+	// the first; a session's digest names what changed since.
+	lastWake *supervisorWake
+}
+
+// supervisorStatusTrigger reports whether a trigger of kind is a status
+// check rather than an event: a sweep, a free slot, or a stalled reaction.
+func supervisorStatusTrigger(kind string) bool {
+	switch kind {
+	case SupervisorTriggerSweep, SupervisorTriggerIdleSlot, SupervisorTriggerStalledReaction:
+		return true
+	}
+	return false
+}
+
+// supervisorSessionModel is the model a session on triggers runs on:
+// sc.StatusModel when it is set and every trigger is a status check, else
+// "", the agent's own.
+func supervisorSessionModel(sc config.SupervisorConfig, triggers []SupervisorTrigger) string {
+	if sc.StatusModel == "" || len(triggers) == 0 {
+		return ""
+	}
+	for _, t := range triggers {
+		if !supervisorStatusTrigger(t.Kind) {
+			return ""
+		}
+	}
+	return sc.StatusModel
 }
 
 // supervisorIdleSeenFor is how long a digest a session took no action on
@@ -549,13 +578,17 @@ func (s *supervisorState) noteSessionNoops(kind, digest string, quiet bool, outc
 // is the one it was suspended on. A trigger of a suspended kind on another
 // digest lifts the suspension. It reports whether the session it admits is
 // a quiet sweep. Must run on the event loop.
-func (o *Orchestrator) admitSupervisorTriggers(digest string, now time.Time) (quiet bool) {
+func (o *Orchestrator) admitSupervisorTriggers(digest string, work bool, now time.Time) (quiet bool) {
 	s := o.state.supervisor
 	changed := (s.last == nil || s.last.Digest != digest) && !s.seenIdle(digest, now)
 	quietDue := s.last == nil || !now.Before(s.last.StartedAt.Add(time.Duration(s.cfg.QuietSweepMS)*time.Millisecond))
 	kept := make([]SupervisorTrigger, 0, len(s.pending))
 	var dropped []string
 	for _, t := range s.pending {
+		if t.Kind == SupervisorTriggerSweep && !work {
+			dropped = append(dropped, t.Kind)
+			continue
+		}
 		quietSweep := !changed && quietDue && t.Kind == SupervisorTriggerSweep
 		if held, ok := s.suspended[t.Kind]; ok {
 			if held.Digest != digest {
@@ -648,8 +681,9 @@ func (o *Orchestrator) superviseOnLoop(ctx context.Context, now time.Time) {
 	if s.run != nil || s.pause != nil || len(s.pending) == 0 {
 		return
 	}
-	digest := supervisorStateDigest(o.state, now)
-	quiet := o.admitSupervisorTriggers(digest, now)
+	wake := observeSupervisorWake(o.state, now)
+	digest := wake.digest()
+	quiet := o.admitSupervisorTriggers(digest, wake.hasWork(o.state), now)
 	if len(s.pending) == 0 {
 		o.notifyObservers()
 		return
@@ -673,12 +707,12 @@ func (o *Orchestrator) superviseOnLoop(ctx context.Context, now time.Time) {
 		o.notifyObservers()
 		return
 	}
-	o.startSupervisorSession(ctx, sc, now, digest, quiet)
+	o.startSupervisorSession(ctx, sc, now, wake, digest, quiet)
 }
 
 // startSupervisorSession starts a session on the state digest for every
 // kept trigger. Must run on the event loop.
-func (o *Orchestrator) startSupervisorSession(ctx context.Context, sc config.SupervisorConfig, now time.Time, digest string, quiet bool) {
+func (o *Orchestrator) startSupervisorSession(ctx context.Context, sc config.SupervisorConfig, now time.Time, wake supervisorWake, digest string, quiet bool) {
 	s := o.state.supervisor
 	adapter, _ := o.agentAdapterByKind(sc.Agent)
 	triggers := s.pending
@@ -706,7 +740,11 @@ func (o *Orchestrator) startSupervisorSession(ctx context.Context, sc config.Sup
 	}
 
 	cfg := o.workflowManager.Config()
+	state := buildSupervisorDigest(o.state, now)
+	state.Changed = wake.changedSince(s.lastWake)
+	s.lastWake = &wake
 	launch := supervisorLaunch{
+		model:       supervisorSessionModel(sc, triggers),
 		adapter:     adapter,
 		cfg:         cfg,
 		kind:        sc.Agent,
@@ -715,13 +753,14 @@ func (o *Orchestrator) startSupervisorSession(ctx context.Context, sc config.Sup
 		token:       o.supervisorToken,
 		apiURL:      o.sessionAPIURL,
 		triggers:    triggers,
-		digest:      buildSupervisorDigest(o.state, now),
+		digest:      state,
 		tokensLeft:  int64(sc.MaxTokensPerDay) - s.tokensUsed,
 		workflowDir: filepath.Dir(o.workflowManager.WorkflowAbsPath()),
 	}
 	log := o.logger.With(slog.String("supervisor_trigger", first.Kind), slog.Int("triggers", len(triggers)))
 	log.Info("supervisor session started",
 		slog.String("agent_kind", sc.Agent),
+		slog.String("model", launch.model),
 		slog.String("digest", digest),
 		slog.Bool("quiet_sweep", quiet),
 		slog.Int("sessions_today", s.sessionsUsed),
@@ -795,6 +834,7 @@ type supervisorLaunch struct {
 	adapter     domain.AgentAdapter
 	cfg         config.ServiceConfig
 	kind        string
+	model       string // the model setting the session runs with; "" keeps the agent's own
 	promptPath  string
 	dir         string
 	token       string
@@ -883,6 +923,9 @@ func (o *Orchestrator) runSupervisorSession(ctx context.Context, run *supervisor
 		return ended(fmt.Errorf("supervisor directory: %w", err))
 	}
 	settings := config.ResolveAgentSettings(launch.cfg, config.SettingsSelection{Kind: launch.kind}, launch.workflowDir)
+	if launch.model != "" {
+		settings.Passthrough[registry.ModelKey] = launch.model
+	}
 	session, err := launch.adapter.StartSession(ctx, domain.StartSessionParams{
 		WorkspacePath: launch.dir,
 		AgentConfig:   toDomainAgentConfig(launch.cfg, launch.kind, false),

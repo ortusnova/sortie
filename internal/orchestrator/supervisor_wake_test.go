@@ -2,11 +2,13 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sortie-ai/sortie/internal/config"
 	"github.com/sortie-ai/sortie/internal/domain"
@@ -411,6 +413,7 @@ func TestSupervisor_TheQuietSweep(t *testing.T) {
 	t.Parallel()
 	h := newSupHarness(t, func(cfg *config.ServiceConfig) { cfg.Supervisor.SweepIntervalMS = 1 })
 	h.run()
+	h.onLoop(func(context.Context) { h.o.state.FaultHolds["id-5"] = "pf-held" })
 
 	first := h.waitSessions(1)
 	if first.LastSession.Triggers[0].Kind != SupervisorTriggerSweep {
@@ -437,6 +440,98 @@ func TestSupervisor_TheQuietSweep(t *testing.T) {
 		if len(snap.Suspended) != 0 {
 			t.Fatalf("quiet sweeps suspended %+v, want none", snap.Suspended)
 		}
+	}
+}
+
+// A sweep starts a session only on a state with something a rule could
+// act on: a park, a hold no question for a person covers, an expired
+// lease, a pull request that conflicts or waited ready, or a fault that
+// holds stories and waits on no person.
+func TestSupervisorWake_HasWork(t *testing.T) {
+	t.Parallel()
+	question := func(s *State) {
+		s.PlatformFaults["pf-q"] = &PlatformFault{
+			ID: "pf-q", Class: PlatformFaultClassSupervisorQuestion, Action: &failcause.PersonAction{Action: "decide", Where: "p1"},
+			Holds: []PlatformFaultHold{{IssueID: "id-5", Identifier: "ONS-5"}},
+		}
+		s.FaultHolds["id-5"] = "pf-q"
+	}
+	tests := []struct {
+		name  string
+		setup func(s *State)
+		want  bool
+	}{
+		{name: "nothing", setup: func(*State) {}},
+		{name: "a story held only by its blockers", setup: func(s *State) { s.Held["id-5"] = blockedHold("ONS-5", "id-b1") }},
+		{name: "a question that waits on its person", setup: question},
+		{name: "a pull request ready for less than the ready age", setup: func(s *State) {
+			s.PendingReactions[ReactionKey("id-41", ReactionKindReview)] = readyReviewEntry("id-41", 41, "head-41")
+		}},
+		{name: "a live lease", setup: func(s *State) {
+			s.StandingHolds["id-5"] = &StandingHold{Identifier: "ONS-5", Holder: "supervisor", Until: time.Now().Add(time.Hour)}
+		}},
+		{name: "a question whose action a person marked done", want: true, setup: func(s *State) {
+			question(s)
+			s.PlatformFaults["pf-q"].ActionDoneAt = time.Now()
+		}},
+		{name: "a fault with no person action that holds a story", want: true, setup: func(s *State) {
+			s.PlatformFaults["pf-c"] = &PlatformFault{ID: "pf-c", Class: "credentials", Holds: []PlatformFaultHold{{IssueID: "id-6", Identifier: "ONS-6"}}}
+			s.FaultHolds["id-6"] = "pf-c"
+		}},
+		{name: "a park", want: true, setup: func(s *State) {
+			s.Parked["id-7"] = &ParkedEntry{Identifier: "ONS-7", Reason: parkReasonAgentBlocked}
+		}},
+		{name: "a story held for another reason", want: true, setup: func(s *State) {
+			s.Held["id-8"] = &HeldEntry{Identifier: "ONS-8", Reason: SkipReason("no_matching_rule")}
+		}},
+		{name: "a budget hold", want: true, setup: func(s *State) {
+			s.BudgetExhausted["id-9"] = &BudgetExhaustedEntry{Identifier: "ONS-9", Reason: "sessions"}
+		}},
+		{name: "an expired lease", want: true, setup: func(s *State) {
+			s.StandingHolds["id-5"] = &StandingHold{Identifier: "ONS-5", Holder: "supervisor", Until: time.Now().Add(-time.Minute)}
+		}},
+		{name: "a pull request that conflicts", want: true, setup: func(s *State) {
+			s.PendingReactions[ReactionKey("id-41", ReactionKindMergeConflict)] = conflictEntry("id-41", 41, "head-41", time.Now())
+		}},
+		{name: "a pull request ready past the ready age", want: true, setup: func(s *State) {
+			s.PendingReactions[ReactionKey("id-41", ReactionKindReview)] = readyReviewEntry("id-41", 41, "head-41")
+			s.supervisor.readySince["owner/repo#41@head-41"] = time.Now().Add(-supervisorReadyAge - time.Minute)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			state := NewState(1000, 2, 0, nil, AgentTotals{})
+			state.supervisor = newSupervisorState()
+			state.Held = map[string]*HeldEntry{}
+			if state.StandingHolds == nil {
+				state.StandingHolds = map[string]*StandingHold{}
+			}
+			tt.setup(state)
+			w := observeSupervisorWake(state, time.Now())
+			if got := w.hasWork(state); got != tt.want {
+				t.Errorf("hasWork = %v, want %v, on %+v", got, tt.want, w)
+			}
+		})
+	}
+}
+
+// The digest names the members of the wake state that changed since the
+// last session: every one for the first session, then only what differs.
+func TestSupervisorWake_ChangedSince(t *testing.T) {
+	t.Parallel()
+	first := supervisorWake{Parked: []wakePark{{IssueID: "id-7", Reason: "agent_blocked"}}}
+	if got := first.changedSince(nil); !slices.Equal(got, []string{"held", "leases", "parked", "pulls", "faults", "questions"}) {
+		t.Errorf("first session changed = %v, want every member", got)
+	}
+	if got := first.changedSince(&first); len(got) != 0 {
+		t.Errorf("an unchanged state changed = %v, want none", got)
+	}
+	next := first
+	next.Parked = nil
+	next.Pulls = []wakePull{{PullRequest: "owner/repo#41", State: wakePullReady, Old: true}}
+	if got := next.changedSince(&first); !slices.Equal(got, []string{"parked", "pulls"}) {
+		t.Errorf("changed = %v, want parked and pulls", got)
 	}
 }
 
@@ -746,4 +841,53 @@ func TestScenario_AParkedStorysPullRequestWaitsReady(t *testing.T) {
 	}
 	idle(55*time.Minute, nil)
 	h.waitSessions(2)
+}
+
+// The digest a session reads is short: a question that waits on its
+// person carries what it holds and a clipped action, not its cause and
+// detail, and every other free text is clipped at a rune boundary.
+func TestSupervisorDigest_ClipsTextAndShortensQuestionsThatWait(t *testing.T) {
+	t.Parallel()
+	long := strings.Repeat("é", 2000)
+	state := NewState(1000, 2, 0, nil, AgentTotals{})
+	state.supervisor = newSupervisorState()
+	state.PlatformFaults = map[string]*PlatformFault{
+		"pf-q": {
+			ID: "pf-q", Class: PlatformFaultClassSupervisorQuestion, Cause: long, Detail: long, QuestionKind: "decision",
+			Action: &failcause.PersonAction{Action: long, Where: long},
+			Holds:  []PlatformFaultHold{{IssueID: "id-5", Identifier: "ONS-5"}},
+		},
+		"pf-c": {ID: "pf-c", Class: "credentials", Cause: long, Detail: long},
+	}
+	state.Parked["id-7"] = &ParkedEntry{Identifier: "ONS-7", Reason: parkReasonAgentBlocked, Statement: long}
+
+	d := buildSupervisorDigest(state, time.Now())
+	faults := map[string]digestPlatformFault{}
+	for _, f := range d.PlatformFaults {
+		faults[f.ID] = f
+	}
+	q := faults["pf-q"]
+	if !q.WaitsOnPerson || q.Cause != "" || q.Detail != "" || q.Where != "" || !slices.Equal(q.Stories, []string{"ONS-5"}) {
+		t.Errorf("the waiting question = %+v, want its stories and no cause, detail or place", q)
+	}
+	if len(q.PersonAction) > supervisorDigestQuestionMax+len("…") || !utf8.ValidString(q.PersonAction) || !strings.HasSuffix(q.PersonAction, "…") {
+		t.Errorf("the waiting question's action is %d bytes, valid %v; want at most %d, cut at a rune", len(q.PersonAction), utf8.ValidString(q.PersonAction), supervisorDigestQuestionMax)
+	}
+	c := faults["pf-c"]
+	if c.WaitsOnPerson || len(c.Cause) > supervisorDigestTextMax+len("…") || len(c.Detail) > supervisorDigestTextMax+len("…") || !utf8.ValidString(c.Cause) {
+		t.Errorf("the credentials fault = %d-byte cause, %d-byte detail; want each at most %d", len(c.Cause), len(c.Detail), supervisorDigestTextMax)
+	}
+	if got := d.Parked[0].Statement; len(got) > supervisorDigestTextMax+len("…") || !strings.HasSuffix(got, "…") {
+		t.Errorf("the park's statement is %d bytes, want at most %d", len(got), supervisorDigestTextMax)
+	}
+	body, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(body) > 4000 {
+		t.Errorf("the digest is %d bytes with 12 kB of free text in the state, want under 4000", len(body))
+	}
+	if clipText("short", 10) != "short" {
+		t.Errorf("clipText cut a text under its limit")
+	}
 }

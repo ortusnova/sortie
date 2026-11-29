@@ -4,16 +4,28 @@ import (
 	"cmp"
 	"slices"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sortie-ai/sortie/internal/redact"
 )
 
+// supervisorDigestTextMax bounds each free text the digest carries, in
+// bytes; the issue's detail in the state API has the whole text.
+const supervisorDigestTextMax = 400
+
+// supervisorDigestQuestionMax bounds the person action of a fault that
+// waits on a person: the question is asked, and the supervisor needs only
+// to know what it holds.
+const supervisorDigestQuestionMax = 160
+
 // supervisorDigest is the state a supervisor session's prompt carries:
 // what the state API serves of runs, retries, parks, holds, leases,
 // platform faults and pull request reactions, and the plan blockers that
-// hold stories.
+// hold stories, each free text clipped. Changed names the members of the
+// wake state that differ from the last session's.
 type supervisorDigest struct {
 	GeneratedAt    time.Time             `json:"generated_at"`
+	Changed        []string              `json:"changed_since_last_session"`
 	DispatchPaused bool                  `json:"dispatch_paused"`
 	SlotsUsed      int                   `json:"slots_used"`
 	SlotsLimit     int                   `json:"slots_limit"`
@@ -73,16 +85,31 @@ type digestBudgetHold struct {
 }
 
 type digestPlatformFault struct {
-	ID           string   `json:"id"`
-	Class        string   `json:"class"`
-	Cause        string   `json:"cause"`
-	Detail       string   `json:"detail,omitempty"`
-	PersonAction string   `json:"person_action,omitempty"`
-	Where        string   `json:"where,omitempty"`
-	QuestionKind string   `json:"question_kind,omitempty"`
-	RaisedBy     string   `json:"raised_by,omitempty"`
-	ActionDone   bool     `json:"action_done"`
-	Stories      []string `json:"stories"`
+	ID            string   `json:"id"`
+	Class         string   `json:"class"`
+	Cause         string   `json:"cause,omitempty"`
+	Detail        string   `json:"detail,omitempty"`
+	PersonAction  string   `json:"person_action,omitempty"`
+	Where         string   `json:"where,omitempty"`
+	QuestionKind  string   `json:"question_kind,omitempty"`
+	RaisedBy      string   `json:"raised_by,omitempty"`
+	ActionDone    bool     `json:"action_done"`
+	WaitsOnPerson bool     `json:"waits_on_person,omitempty"`
+	Stories       []string `json:"stories"`
+}
+
+// clipText masks s and cuts it to at most n bytes at a rune boundary,
+// marking the cut.
+func clipText(s string, n int) string {
+	s = redact.Mask(s)
+	if len(s) <= n {
+		return s
+	}
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
 }
 
 type digestReaction struct {
@@ -111,6 +138,7 @@ type digestBlocker struct {
 func buildSupervisorDigest(state *State, now time.Time) supervisorDigest {
 	d := supervisorDigest{
 		GeneratedAt:    now.UTC(),
+		Changed:        []string{},
 		DispatchPaused: state.dispatchPause != nil,
 		SlotsUsed:      AgentsRunning(state.Running),
 		SlotsLimit:     state.MaxConcurrentAgents,
@@ -129,11 +157,11 @@ func buildSupervisorDigest(state *State, now time.Time) supervisorDigest {
 	}
 	for _, e := range state.RetryAttempts {
 		d.Retrying = append(d.Retrying, digestRetry{
-			Identifier: e.Identifier, Attempt: e.Attempt, DueAt: time.UnixMilli(e.DueAtMS).UTC(), Error: redact.Mask(e.Error),
+			Identifier: e.Identifier, Attempt: e.Attempt, DueAt: time.UnixMilli(e.DueAtMS).UTC(), Error: clipText(e.Error, supervisorDigestTextMax),
 		})
 	}
 	for _, e := range state.Parked {
-		d.Parked = append(d.Parked, digestPark{Identifier: e.Identifier, Reason: e.Reason, ParkedAt: e.ParkedAt.UTC(), Statement: redact.Mask(e.Statement)})
+		d.Parked = append(d.Parked, digestPark{Identifier: e.Identifier, Reason: e.Reason, ParkedAt: e.ParkedAt.UTC(), Statement: clipText(e.Statement, supervisorDigestTextMax)})
 	}
 	for _, e := range state.Held {
 		d.Held = append(d.Held, digestHold{Identifier: e.Identifier, Reason: string(e.Reason), Since: e.Since.UTC()})
@@ -148,7 +176,7 @@ func buildSupervisorDigest(state *State, now time.Time) supervisorDigest {
 	}
 	for _, h := range snapshotStandingHolds(state) {
 		lease := digestLease{
-			Identifier: h.Identifier, Holder: h.Holder, Reason: redact.Mask(h.Reason), Evidence: redact.Mask(h.Evidence),
+			Identifier: h.Identifier, Holder: h.Holder, Reason: clipText(h.Reason, supervisorDigestTextMax), Evidence: clipText(h.Evidence, supervisorDigestTextMax),
 			RenewedAt: h.RenewedAt.UTC(), Until: h.Until.UTC(),
 		}
 		if !h.ExpiredAt.IsZero() {
@@ -161,11 +189,20 @@ func buildSupervisorDigest(state *State, now time.Time) supervisorDigest {
 		d.BudgetHeld = append(d.BudgetHeld, digestBudgetHold{Identifier: e.Identifier, Reason: e.Reason})
 	}
 	for _, f := range snapshotPlatformFaults(state) {
-		fault := digestPlatformFault{ID: f.ID, Class: f.Class, Cause: f.Cause, Detail: f.Detail, ActionDone: !f.ActionDoneAt.IsZero(),
+		fault := digestPlatformFault{ID: f.ID, Class: f.Class, ActionDone: !f.ActionDoneAt.IsZero(),
 			QuestionKind: f.QuestionKind, RaisedBy: f.RaisedBy, Stories: []string{},
 		}
-		if f.Action != nil {
-			fault.PersonAction, fault.Where = f.Action.Action, f.Action.Where
+		switch {
+		case f.Action != nil && f.ActionDoneAt.IsZero():
+			// The question is asked and waits on its person: what it
+			// holds is all the supervisor acts on.
+			fault.WaitsOnPerson = true
+			fault.PersonAction = clipText(f.Action.Action, supervisorDigestQuestionMax)
+		default:
+			fault.Cause, fault.Detail = clipText(f.Cause, supervisorDigestTextMax), clipText(f.Detail, supervisorDigestTextMax)
+			if f.Action != nil {
+				fault.PersonAction, fault.Where = clipText(f.Action.Action, supervisorDigestTextMax), clipText(f.Action.Where, supervisorDigestTextMax)
+			}
 		}
 		for _, h := range f.Holds {
 			fault.Stories = append(fault.Stories, h.Identifier)

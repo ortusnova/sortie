@@ -159,6 +159,7 @@ var knownFieldsRegistry = map[string]SectionSchema{
 			{Name: "max_tokens_per_day", Type: FieldInt},
 			{Name: "quiet_sweep_ms", Type: FieldInt},
 			{Name: "noop_limit", Type: FieldInt},
+			{Name: "status_model", Type: FieldString},
 		},
 	},
 	"environment": {
