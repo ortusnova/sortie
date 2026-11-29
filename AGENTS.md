@@ -21,6 +21,10 @@ An agent orchestrator that ships as one statically-linked binary with no runtime
 - **The dashboard draws structure with layout, never with characters.** No Unicode arrows, check marks, bullets or box glyphs to connect or mark values (`a → b`, `✓ done`), and no ` · ` separator where a column, a second line, a chip or a stepper can carry the split. Glyphs come from `web/src/components/icons.tsx`.
 - **The dashboard's build output under `internal/server/ui/dist` is committed.** `make ui-build` regenerates it from `web/`; commit it with the sources it was built from, and resolve a conflict in it by rebuilding, never by hand.
 
+## Job egress
+
+A job of this repository reaches only the hosts in `.sortie/egress.yaml` on the default branch, plus the agent harness's own hosts, which the platform adds. A request to any other host is refused. Sortie never reads the file from your issue branch, so adding a host there does not unblock your own job. When work needs a host the file lacks, add it with its `reason` to `.sortie/egress.yaml` in a reviewed commit, or stop and ask (`blocked`). Never work around a refusal through a mirror, a proxy, a vendored copy or another host.
+
 ## Boundaries
 
 ### Always
