@@ -303,7 +303,7 @@ The plan store adapter reads the plan graph (version 3) that the workflow's `gra
 
 - `fetch_candidate_issues` runs the command and decodes the graph. A command that fails or times out, a graph that does not decode, and a graph before version 3 return an error, so nothing is dispatched until a later fetch succeeds. The other reads use the last graph read.
 - A story reads in `tracker.release_state` while its graph `state` is `approved`, and then in the state Sortie last moved it to; in `backlog_state` as `draft` or `needs_revision`; in `cancel_state` as `retired` or `cancelled`; and in `done_state` as `delivered`. A withdrawal therefore leaves the active states at the next fetch, and reconciliation stops the run.
-- Its blockers are the graph's `blocks` edges, each with its plan key and its state.
+- Its blockers are the graph's `blocks` edges, each with its plan key and its state, and `Delivered` set when the graph reads the blocker `delivered`: the plan-control blocker rule counts it as Sortie's own merge record would.
 - `transition_issue`, `comment_issue`, `add_label` and `remove_label` write to the adapter's live state file, which survives a restart; the labels go through the shared label mechanism. A transition to `backlog_state` or `cancel_state` returns `tracker_payload_error`: a pull-back or a cancel is a person's decision, recorded in the store.
 - It implements `PlanKeyFinder`, with each story's ID as its plan key, and declares no write capability: there is nothing to sync into it.
 - It is a plan graph source: it declares `TrackerMeta.PlanGraphSource` and implements `plan.GraphSource`, which returns the last graph it read (§11.8). Every comment it holds is one Sortie wrote.
