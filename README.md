@@ -81,6 +81,10 @@ Sortie runs the same way on a laptop, a VM, or a Kubernetes cluster. It ships as
 
 Sortie is a single binary. There's no separate database or job queue to deploy, and Sortie itself sends no telemetry.
 
+## Job Egress
+
+A job of this repository that Sortie runs on a remote worker reaches only two sets of hosts: the hosts in [`.sortie/egress.yaml`](.sortie/egress.yaml) as it stands on the default branch, and the agent harness's own hosts, which the platform adds. A request to any other host is refused. Sortie reads the file from the default branch only, never from an issue branch, so a host added on a job's own branch reaches no job until a merge puts it on the default branch. When work needs a host the file lacks, add the host with its `reason` to `.sortie/egress.yaml` in a reviewed commit, or stop and ask. Never work around a refusal. The file's format is under "Job egress policy" in [`docs/workflow-reference.md`](docs/workflow-reference.md#job-egress-policy).
+
 ## Documentation
 
 Full configuration reference, CLI usage, and getting started guide: [docs.sortie-ai.com](https://docs.sortie-ai.com)

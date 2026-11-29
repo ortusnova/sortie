@@ -659,12 +659,11 @@ func TestScenario_BlockedStoriesAndRunsThatComeAndGo(t *testing.T) {
 	h := newSupHarness(t, func(cfg *config.ServiceConfig) { cfg.Agent.MaxConcurrentAgents = 8 })
 	h.run()
 
-	// The replay spans seven hours of one UTC day: the sessions counted
-	// are the day's, which a new UTC day resets.
+	// The replay starts now, as the loop's own sweep schedule does: a
+	// start later than the first sweep due would find it due at once. Its
+	// seven hours may cross a UTC day, which resets the day's session
+	// count, so the sessions counted are the agent's.
 	start := time.Now()
-	if day := utcDay(start); utcDay(start.Add(8 * time.Hour)).After(day) {
-		start = day.Add(24*time.Hour + time.Minute)
-	}
 	blockers := []string{"id-b1", "id-b2", "id-b3", "id-b4"}
 	h.onLoop(func(context.Context) {
 		s := h.o.state
@@ -687,8 +686,8 @@ func TestScenario_BlockedStoriesAndRunsThatComeAndGo(t *testing.T) {
 		var n int
 		waittest.Until(t, func() error {
 			var running bool
-			h.onLoop(func(context.Context) { running, n = h.o.state.supervisor.run != nil, h.o.state.supervisor.sessionsUsed })
-			if running || h.sup.sessions() != n {
+			h.onLoop(func(context.Context) { running = h.o.state.supervisor.run != nil })
+			if n = h.sup.sessions(); running {
 				return fmt.Errorf("a session of %d runs", n)
 			}
 			return nil
