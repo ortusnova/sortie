@@ -470,6 +470,14 @@ func TestSupervisorWake_HasWork(t *testing.T) {
 		{name: "a live lease", setup: func(s *State) {
 			s.StandingHolds["id-5"] = &StandingHold{Identifier: "ONS-5", Holder: "supervisor", Until: time.Now().Add(time.Hour)}
 		}},
+		{name: "a parked story a question that waits on its person holds", setup: func(s *State) {
+			question(s)
+			s.Parked["id-5"] = &ParkedEntry{Identifier: "ONS-5", Reason: parkReasonAgentBlocked}
+		}},
+		{name: "a parked story beside another's question", want: true, setup: func(s *State) {
+			question(s)
+			s.Parked["id-7"] = &ParkedEntry{Identifier: "ONS-7", Reason: parkReasonAgentBlocked}
+		}},
 		{name: "a question whose action a person marked done", want: true, setup: func(s *State) {
 			question(s)
 			s.PlatformFaults["pf-q"].ActionDoneAt = time.Now()

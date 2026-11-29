@@ -301,24 +301,30 @@ func observeSupervisorWake(state *State, now time.Time) supervisorWake {
 }
 
 // hasWork reports whether w holds anything a supervisor rule could act on
-// now: a park, a held story whose hold no question for a person covers, an
+// now: a park or a held story that no question for a person holds, an
 // expired lease, a pull request that conflicts or waited ready past
 // supervisorReadyAge, or a fault that holds stories and waits on no
 // person. A sweep starts no session without it: a state where everything
 // waits on a run, a check or a person gives a session nothing to do.
 func (w supervisorWake) hasWork(state *State) bool {
-	if len(w.Parked) > 0 {
-		return true
-	}
 	waiting := make(map[string]struct{}, len(w.Questions))
 	for _, q := range w.Questions {
 		waiting[q.FaultID] = struct{}{}
 	}
+	// onPerson reports whether a question that waits on its person holds
+	// the story: the supervisor leaves such a story alone until then.
+	onPerson := func(issueID string) bool {
+		_, person := waiting[state.FaultHolds[issueID]]
+		return person
+	}
+	for _, p := range w.Parked {
+		if !onPerson(p.IssueID) {
+			return true
+		}
+	}
 	for _, h := range w.Held {
-		if fault, ok := state.FaultHolds[h.IssueID]; ok && h.Reason == "platform_fault: "+fault {
-			if _, person := waiting[fault]; person {
-				continue
-			}
+		if fault, ok := state.FaultHolds[h.IssueID]; ok && h.Reason == "platform_fault: "+fault && onPerson(h.IssueID) {
+			continue
 		}
 		return true
 	}
