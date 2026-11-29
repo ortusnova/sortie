@@ -11,7 +11,6 @@ import (
 	"github.com/sortie-ai/sortie/internal/config"
 	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/failcause"
-	"github.com/sortie-ai/sortie/internal/notify/route"
 	"github.com/sortie-ai/sortie/internal/persistence"
 	"github.com/sortie-ai/sortie/internal/waittest"
 )
@@ -244,17 +243,15 @@ func TestScenario_AReadyPullRequestAges(t *testing.T) {
 	}
 }
 
-// Scenario "Three no-ops in a row": three consecutive idle_slot sessions
-// take no action on one digest; idle_slot then starts no session on that
-// digest, Sortie publishes supervisor.loop_suspected, and the state shows
-// the suspended kind. A changed digest lifts it.
-func TestScenario_ThreeNoOpsInARow(t *testing.T) {
+// Scenario "A state the supervisor found nothing to do on": an idle_slot
+// session takes no action on state A. The state then moves to B, where a
+// stalled reaction starts a session, and back to A: A starts no session
+// again, whatever came between, while a state never seen does. This is
+// the loop that two states taking turns used to make, one session on each
+// return to A.
+func TestScenario_AStateTheSupervisorFoundNothingToDoOn(t *testing.T) {
 	t.Parallel()
-	spy := &notifierSpy{}
-	h := newSupHarness(t, func(cfg *config.ServiceConfig) {
-		cfg.Notifications.Backends = []config.NotificationBackend{subscribe("webhook", domain.EventSupervisorLoopSuspected)}
-	})
-	h.params = func(p *OrchestratorParams) { p.Router = route.NewRouter(nil, spyLookup(spy)) }
+	h := newSupHarness(t, nil)
 	h.run()
 
 	held := func(ids ...string) func(s *State) {
@@ -265,54 +262,47 @@ func TestScenario_ThreeNoOpsInARow(t *testing.T) {
 			}
 		}
 	}
-	sessions := 0
-	var stateA string
-	// Between two idle_slot sessions on state A, a stalled reaction starts
-	// one on another state, so the last session's digest is never A's.
-	for i, other := range []string{"id-6", "id-7", "id-8"} {
-		h.trigger(SupervisorTriggerIdleSlot, held("id-5"))
-		sessions++
-		snap := h.waitSessions(sessions)
-		if i == 0 {
-			stateA = snap.LastSession.Digest
-		}
-		if snap.LastSession.Triggers[0].Kind != SupervisorTriggerIdleSlot || snap.LastSession.Digest != stateA || snap.LastSession.Actions != 0 {
-			t.Fatalf("session %d = %+v, want a no-op idle_slot session on %s", sessions, snap.LastSession, stateA)
-		}
-		h.trigger(SupervisorTriggerStalledReaction, held("id-5", other))
-		sessions++
-		h.waitSessions(sessions)
-	}
-
-	snap := h.snapshot()
-	if len(snap.Suspended) != 1 || snap.Suspended[0].Kind != SupervisorTriggerIdleSlot || snap.Suspended[0].Digest != stateA || snap.Suspended[0].Sessions != 3 {
-		t.Fatalf("suspended = %+v, want idle_slot on %s after 3 sessions", snap.Suspended, stateA)
-	}
-	waittest.Until(t, func() error {
-		sent := spy.notifications()
-		if len(sent) != 1 {
-			return fmt.Errorf("notifications = %d, want 1", len(sent))
-		}
-		facts, ok := sent[0].Message.Facts.(domain.SupervisorLoopSuspectedFacts)
-		if sent[0].Envelope.EventType != domain.EventSupervisorLoopSuspected || !ok || facts.TriggerKind != SupervisorTriggerIdleSlot || facts.Digest != stateA {
-			return fmt.Errorf("notification = %+v, want supervisor.loop_suspected for idle_slot on %s", sent[0], stateA)
-		}
-		return nil
-	})
-
 	h.trigger(SupervisorTriggerIdleSlot, held("id-5"))
-	if pending := h.pending(); len(pending) != 0 || h.sup.sessions() != sessions {
-		t.Fatalf("suspended idle_slot on its digest: pending %v, %d sessions, want none started", triggerKinds(pending), h.sup.sessions())
+	stateA := h.waitSessions(1).LastSession.Digest
+
+	h.trigger(SupervisorTriggerStalledReaction, held("id-5", "id-6"))
+	if snap := h.waitSessions(2); snap.LastSession.Digest == stateA {
+		t.Fatalf("the stalled reaction's session ran on A's digest %s", stateA)
+	}
+
+	for range 3 {
+		h.trigger(SupervisorTriggerIdleSlot, held("id-5"))
+		if pending := h.pending(); len(pending) != 0 || h.sup.sessions() != 2 {
+			t.Fatalf("back on state A: pending %v, %d sessions, want none started", triggerKinds(pending), h.sup.sessions())
+		}
+		h.trigger(SupervisorTriggerStalledReaction, held("id-5", "id-6"))
+		if pending := h.pending(); len(pending) != 0 || h.sup.sessions() != 2 {
+			t.Fatalf("back on state B: pending %v, %d sessions, want none started", triggerKinds(pending), h.sup.sessions())
+		}
 	}
 
 	h.trigger(SupervisorTriggerIdleSlot, held("id-5", "id-9"))
-	sessions++
-	snap = h.waitSessions(sessions)
-	if snap.LastSession.Triggers[0].Kind != SupervisorTriggerIdleSlot || snap.LastSession.Digest == stateA || len(snap.Suspended) != 0 {
-		t.Errorf("after the digest changed: last %+v, suspended %+v, want an idle_slot session and no suspension", snap.LastSession, snap.Suspended)
+	if snap := h.waitSessions(3); snap.LastSession.Digest == stateA {
+		t.Errorf("a state never seen started no session of its own")
 	}
-	if n := len(spy.notifications()); n != 1 {
-		t.Errorf("notifications = %d, want the one loop suspicion", n)
+}
+
+// A digest a session took no action on starts sessions again once
+// supervisorIdleSeenFor has passed.
+func TestSupervisor_AnIdleDigestIsForgottenAfterADay(t *testing.T) {
+	t.Parallel()
+	s := newSupervisorState()
+	now := time.Now()
+	s.noteIdleDigest("aaaa", now.Add(-supervisorIdleSeenFor-time.Minute))
+	s.noteIdleDigest("bbbb", now.Add(-time.Hour))
+	if s.seenIdle("aaaa", now) || !s.seenIdle("bbbb", now) {
+		t.Errorf("seenIdle aaaa %v, bbbb %v; want the day-old one forgotten and the hour-old one kept", s.seenIdle("aaaa", now), s.seenIdle("bbbb", now))
+	}
+	for i := range supervisorIdleSeenMax + 5 {
+		s.noteIdleDigest(fmt.Sprintf("d%03d", i), now.Add(time.Duration(i)*time.Second))
+	}
+	if len(s.idleSeen) != supervisorIdleSeenMax || s.seenIdle("d000", now) {
+		t.Errorf("kept %d digests, oldest still there %v; want %d and the oldest dropped", len(s.idleSeen), s.seenIdle("d000", now), supervisorIdleSeenMax)
 	}
 }
 
@@ -519,13 +509,48 @@ func TestSupervisor_IdleSlotIgnoresStoriesHeldOnlyByBlockers(t *testing.T) {
 	}
 }
 
+// A story a platform fault holds while the fault waits on a person's
+// action gives a free slot nothing to wake the supervisor for: it already
+// has the question. Once the person marks the action done, or for a fault
+// with no person action, the hold counts again.
+func TestSupervisor_IdleSlotIgnoresFaultsThatWaitOnAPerson(t *testing.T) {
+	t.Parallel()
+	state := NewState(1000, 4, 0, nil, AgentTotals{})
+	state.supervisor = newSupervisorState()
+	state.supervisor.enabled = true
+	state.PlatformFaults = map[string]*PlatformFault{
+		"pf-person": {ID: "pf-person", Class: "supervisor_question", Action: &failcause.PersonAction{Action: "sign in", Where: "p1"}},
+		"pf-check":  {ID: "pf-check", Class: "credentials"},
+	}
+	state.FaultHolds = map[string]string{"id-5": "pf-person", "id-6": "pf-person"}
+	idle := func() []SupervisorTrigger {
+		state.supervisor.pending = nil
+		noteIdleSlot(state, 0, time.Now())
+		return state.supervisor.pending
+	}
+	if got := idle(); len(got) != 0 {
+		t.Fatalf("stories held by a question that waits on a person noted %v, want nothing", triggerKinds(got))
+	}
+	state.PlatformFaults["pf-person"].ActionDoneAt = time.Now()
+	if got := idle(); len(got) != 1 || !strings.Contains(got[0].Detail, "2 stories are held") {
+		t.Fatalf("after the action was marked done: %+v, want idle_slot for both stories", got)
+	}
+	state.PlatformFaults["pf-person"].ActionDoneAt = time.Time{}
+	state.FaultHolds["id-7"] = "pf-check"
+	if got := idle(); len(got) != 1 || !strings.Contains(got[0].Detail, "1 stories are held") {
+		t.Fatalf("a fault with no person action: %+v, want idle_slot for its story alone", got)
+	}
+}
+
 // Scenario "Blocked stories and runs that come and go" replays p1 on
 // 2026-11-05: up to twelve stories wait on four blockers that are in
 // progress or in review, a slot is free, the blockers' runs and fix jobs
 // start and end, and the questions for a person grow old. None of that
-// starts a session. The state first seen starts one, the one actual change
-// (a blocker's pull request that conflicts) one more, and on an unchanged
-// state the quiet sweep runs once per supervisor.quiet_sweep_ms.
+// starts a session, nor does a free slot while the one fault-held story
+// waits on its question's person. The first sweep looks at the state once,
+// the one actual change (a blocker's pull request that conflicts) starts
+// one more, and on an unchanged state the quiet sweep runs once per
+// supervisor.quiet_sweep_ms.
 func TestScenario_BlockedStoriesAndRunsThatComeAndGo(t *testing.T) {
 	t.Parallel()
 	h := newSupHarness(t, func(cfg *config.ServiceConfig) { cfg.Agent.MaxConcurrentAgents = 8 })
@@ -610,13 +635,14 @@ func TestScenario_BlockedStoriesAndRunsThatComeAndGo(t *testing.T) {
 		}
 	}
 
-	// The first pass starts a session on the state it first sees: a
-	// question holds a story.
+	// The first pass starts no session: the one story a fault holds waits
+	// on the question's person, and the rest wait on their blockers.
 	pass(start, nil)
-	if n := sessions(); n != 1 {
-		t.Fatalf("the first pass: %d sessions, want 1", n)
+	if n := sessions(); n != 0 {
+		t.Fatalf("the first pass: %d sessions, want 0", n)
 	}
-	// The sweep at an hour finds the same state before the quiet sweep is due.
+	// The first sweep looks at the state once; the next finds it unchanged
+	// before the quiet sweep is due.
 	replay(start.Add(time.Minute), 70)
 	if n := sessions(); n != 1 {
 		t.Fatalf("blocked stories and runs that come and go: %d sessions, want 1", n)

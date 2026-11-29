@@ -183,13 +183,57 @@ type supervisorState struct {
 	proofsEnded  map[string]int       // parked issue ID to the live-proof jobs of it that ended
 	noops        map[string]*noopStreak
 	suspended    map[string]*SupervisorSuspension
+	// idleSeen maps each digest a completed session took no action on to
+	// when it ended. Such a digest starts no session again, whatever
+	// states came between, until supervisorIdleSeenFor has passed: the
+	// supervisor already found nothing to do there.
+	idleSeen map[string]time.Time
 }
+
+// supervisorIdleSeenFor is how long a digest a session took no action on
+// starts no new session; the quiet sweep still looks at it.
+const supervisorIdleSeenFor = 24 * time.Hour
+
+// supervisorIdleSeenMax bounds the digests kept in idleSeen.
+const supervisorIdleSeenMax = 256
 
 func newSupervisorState() *supervisorState {
 	return &supervisorState{
 		stalledSeen: map[string]time.Time{}, readySince: map[string]time.Time{}, proofsEnded: map[string]int{},
-		noops: map[string]*noopStreak{}, suspended: map[string]*SupervisorSuspension{},
+		noops: map[string]*noopStreak{}, suspended: map[string]*SupervisorSuspension{}, idleSeen: map[string]time.Time{},
 	}
+}
+
+// noteIdleDigest records that a completed session ended at at with no
+// action on digest, keeping the newest supervisorIdleSeenMax.
+func (s *supervisorState) noteIdleDigest(digest string, at time.Time) {
+	if digest == "" {
+		return
+	}
+	s.idleSeen[digest] = at
+	for len(s.idleSeen) > supervisorIdleSeenMax {
+		oldest, when := "", time.Time{}
+		for d, t := range s.idleSeen {
+			if oldest == "" || t.Before(when) {
+				oldest, when = d, t
+			}
+		}
+		delete(s.idleSeen, oldest)
+	}
+}
+
+// seenIdle reports whether a session took no action on digest within
+// supervisorIdleSeenFor before now.
+func (s *supervisorState) seenIdle(digest string, now time.Time) bool {
+	at, ok := s.idleSeen[digest]
+	if !ok {
+		return false
+	}
+	if now.Sub(at) > supervisorIdleSeenFor {
+		delete(s.idleSeen, digest)
+		return false
+	}
+	return true
 }
 
 // supervisorSessionStore records the supervisor's sessions.
@@ -371,7 +415,13 @@ func heldStoryIDs(state *State, actionable map[string]struct{}) []string {
 			set[id] = struct{}{}
 		}
 	}
-	for id := range state.FaultHolds {
+	for id, faultID := range state.FaultHolds {
+		// A fault that waits on a person's action is the person's: the
+		// supervisor already has the question, and a free slot gives it
+		// nothing new to do about it.
+		if f := state.PlatformFaults[faultID]; f != nil && f.Action != nil && f.ActionDoneAt.IsZero() {
+			continue
+		}
 		set[id] = struct{}{}
 	}
 	for id := range state.BudgetExhausted {
@@ -462,6 +512,9 @@ const supervisorStreakWindow = 64
 // session a pause or a stop cut short, and one whose actions were not
 // counted leave the streak alone; a session that took an action ends it.
 func (s *supervisorState) noteSessionNoops(kind, digest string, quiet bool, outcome string, actions int, startedAt, now time.Time) *SupervisorSuspension {
+	if actions == 0 && outcome == SupervisorOutcomeCompleted {
+		s.noteIdleDigest(digest, now)
+	}
 	switch {
 	case quiet, digest == "", actions < 0, outcome == "", outcome == SupervisorOutcomePaused, outcome == SupervisorOutcomeCancelled:
 		return nil
@@ -490,14 +543,15 @@ func (s *supervisorState) noteSessionNoops(kind, digest string, quiet bool, outc
 
 // admitSupervisorTriggers keeps of the waiting triggers those that start a
 // session on digest, the state digest now: none when digest is the last
-// session's, except a sweep once supervisor.quiet_sweep_ms has passed
+// session's, or one a session took no action on in the last
+// supervisorIdleSeenFor, except a sweep once supervisor.quiet_sweep_ms has passed
 // since that session started; and none of a suspended kind while digest
 // is the one it was suspended on. A trigger of a suspended kind on another
 // digest lifts the suspension. It reports whether the session it admits is
 // a quiet sweep. Must run on the event loop.
 func (o *Orchestrator) admitSupervisorTriggers(digest string, now time.Time) (quiet bool) {
 	s := o.state.supervisor
-	changed := s.last == nil || s.last.Digest != digest
+	changed := (s.last == nil || s.last.Digest != digest) && !s.seenIdle(digest, now)
 	quietDue := s.last == nil || !now.Before(s.last.StartedAt.Add(time.Duration(s.cfg.QuietSweepMS)*time.Millisecond))
 	kept := make([]SupervisorTrigger, 0, len(s.pending))
 	var dropped []string
