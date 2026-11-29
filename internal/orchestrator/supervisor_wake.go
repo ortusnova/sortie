@@ -300,12 +300,6 @@ func observeSupervisorWake(state *State, now time.Time) supervisorWake {
 	return w
 }
 
-// supervisorStateDigest returns the state digest of state at now. Must run
-// on the event loop.
-func supervisorStateDigest(state *State, now time.Time) string {
-	return observeSupervisorWake(state, now).digest()
-}
-
 // hasWork reports whether w holds anything a supervisor rule could act on
 // now: a park, a held story whose hold no question for a person covers, an
 // expired lease, a pull request that conflicts or waited ready past

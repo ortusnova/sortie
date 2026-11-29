@@ -8458,10 +8458,10 @@ func TestHandleWorkerExit_LiveProofExitKeepsThePark(t *testing.T) {
 
 			result := tt.result
 			result.IssueID, result.Identifier, result.AgentAdapter, result.WorkspacePath = "LP-1", "LP-1-ident", "mock", wsPath
-			before := supervisorStateDigest(state, time.Now())
+			before := observeSupervisorWake(state, time.Now()).digest()
 			HandleWorkerExit(state, result, params)
 
-			if supervisorStateDigest(state, time.Now()) == before {
+			if observeSupervisorWake(state, time.Now()).digest() == before {
 				t.Error("the state digest is unchanged, want the job's end in it for the supervisor to decide the park")
 			}
 			if state.Parked["LP-1"] != park {

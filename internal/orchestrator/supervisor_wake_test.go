@@ -37,7 +37,7 @@ func TestSupervisorWake_DigestTracksWhatTheSupervisorCanActOn(t *testing.T) {
 	}
 	state.Held["id-5"] = &HeldEntry{Identifier: "ONS-5", Reason: SkipBlockedBy}
 	state.StandingHolds["id-6"] = &StandingHold{Identifier: "ONS-6", Holder: "supervisor", RenewedAt: now, Until: now.Add(time.Hour)}
-	base := supervisorStateDigest(state, now)
+	base := observeSupervisorWake(state, now).digest()
 
 	unchanged := map[string]func(){
 		"a slot fills":          func() { state.Held["id-9"] = &HeldEntry{Identifier: "ONS-9", Reason: SkipAgentSlotsFull} },
@@ -61,7 +61,7 @@ func TestSupervisorWake_DigestTracksWhatTheSupervisorCanActOn(t *testing.T) {
 	}
 	for name, change := range unchanged {
 		change()
-		if got := supervisorStateDigest(state, now); got != base {
+		if got := observeSupervisorWake(state, now).digest(); got != base {
 			t.Errorf("%s changed the digest", name)
 		}
 	}
@@ -95,7 +95,7 @@ func TestSupervisorWake_DigestTracksWhatTheSupervisorCanActOn(t *testing.T) {
 	seen := map[string]string{base: "the start"}
 	for _, c := range changed {
 		c.change()
-		got := supervisorStateDigest(state, now)
+		got := observeSupervisorWake(state, now).digest()
 		if prev, ok := seen[got]; ok {
 			t.Errorf("%s left the digest of %s", c.name, prev)
 		}
@@ -104,7 +104,7 @@ func TestSupervisorWake_DigestTracksWhatTheSupervisorCanActOn(t *testing.T) {
 
 	// No supervisor rule acts on how long a question waits: only a person
 	// answers it, and the park or the question already changed the digest.
-	last := supervisorStateDigest(state, now)
+	last := observeSupervisorWake(state, now).digest()
 	for name, change := range map[string]func(){
 		"a parked story's question ages": func() { state.Parked["id-4"].ParkedAt = now.Add(-5 * time.Hour) },
 		"a question for a person ages":   func() { state.PlatformFaults["pf-2"].RecordedAt = now.Add(-5 * time.Hour) },
@@ -113,7 +113,7 @@ func TestSupervisorWake_DigestTracksWhatTheSupervisorCanActOn(t *testing.T) {
 		},
 	} {
 		change()
-		if got := supervisorStateDigest(state, now); got != last {
+		if got := observeSupervisorWake(state, now).digest(); got != last {
 			t.Errorf("%s changed the digest", name)
 		}
 	}
@@ -786,12 +786,12 @@ func TestSupervisorWake_APullRequestOfAHeldStoryIsLeftOut(t *testing.T) {
 	state := NewState(1000, 2, 0, nil, AgentTotals{})
 	state.Parked["id-3"] = &ParkedEntry{Identifier: "ONS-3", Reason: "agent_blocked", ParkedAt: now}
 	state.FaultHolds["id-4"] = "pf-1"
-	base := supervisorStateDigest(state, now)
+	base := observeSupervisorWake(state, now).digest()
 
 	state.PendingReactions[ReactionKey("id-3", ReactionKindReview)] = readyReviewEntry("id-3", 3, "head-3")
 	state.PendingReactions[ReactionKey("id-4", ReactionKindMergeConflict)] = conflictEntry("id-4", 4, "head-4", now)
 	for _, at := range []time.Duration{0, supervisorReadyAge + time.Minute} {
-		if got := supervisorStateDigest(state, now.Add(at)); got != base {
+		if got := observeSupervisorWake(state, now.Add(at)).digest(); got != base {
 			t.Errorf("at %v the held stories' pull requests changed the digest", at)
 		}
 	}
