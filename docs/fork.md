@@ -2,6 +2,13 @@
 
 This repository is the agentic-orchestration fork of [Sortie](https://github.com/sortie-ai/sortie). Its working branch is `plan-bench`; agentic-orchestration pins it as the `sortie/` submodule.
 
+## Feature-scope freeze (2026-12-07, openspec `factory-repo-boundaries`)
+
+`plan-bench` is **frozen for new features** ahead of Phase 3 Hatchet adoption (`hatchet-durable-deliverable-layer`):
+
+- **Allowed:** Bugfixes, security patches, upstream merges, and minimal Phase 2 prod-graduation hooks (`plan-decisions-in-git`, `workstream_id` on `/api/v1/tokens/introspect`, and `quota_exceeded`/`runaway_loop` non-transient fault classification from `cp-egress`).
+- **Prohibited:** New general-purpose DAG scheduling, cron workflows, or non-coding domains (`content`, `support`, `ops`). Route all such work to Hatchet and Deliverable Adapters.
+
 ## Merging upstream
 
 - Merge upstream `main` into `plan-bench` at each upstream release, or weekly when no release comes, whichever is sooner.
