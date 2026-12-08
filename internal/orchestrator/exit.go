@@ -1579,10 +1579,10 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 				)
 				holdUnderPlatformFault(ctx, state, params.Store, heldByFault, faultHoldOf(entry, workerResult, now), log)
 
-			case repeatedFailure && failcause.RouteOf(failureSignature).Route == failcause.RoutePlatform:
-				// The run failed as the previous run did, on something no
-				// session of the issue can fix: record the platform fault
-				// once and hold the issue under it.
+			case (repeatedFailure && failcause.RouteOf(failureSignature).Route == failcause.RoutePlatform) || failcause.RouteOf(failureSignature).ImmediatePark():
+				// The run failed as the previous run did on a platform fault,
+				// or hit an immediate-park fault (such as cp-egress quota_exceeded
+				// or runaway_loop): record the platform fault and hold the issue.
 				routed := failcause.RouteOf(failureSignature)
 				fault := recordPlatformFault(state, newPlatformFaultParams{
 					Signature: failureSignature,
