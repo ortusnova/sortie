@@ -250,6 +250,9 @@ const JobKindCheck = "check"
 type Job struct {
 	ID      string `json:"id"`
 	Attempt int    `json:"attempt"`
+	// WorkstreamID optionally binds the job to a parent workstream for
+	// proxy quota accounting; empty defaults to ID at introspection time.
+	WorkstreamID string `json:"-"`
 	// Kind is empty for an agent run and [JobKindCheck] for a check.
 	Kind string `json:"kind,omitempty"`
 	// Priority is the plan priority; lower runs first and nil runs

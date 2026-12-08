@@ -42,14 +42,16 @@ type introspectRequest struct {
 }
 
 type introspectReply struct {
-	Job     string `json:"job"`
-	Attempt uint64 `json:"attempt"`
-	Flow    Flow   `json:"flow"`
+	Job          string `json:"job"`
+	Attempt      uint64 `json:"attempt"`
+	Flow         Flow   `json:"flow"`
+	WorkstreamID string `json:"workstream_id"`
 }
 
 // IntrospectHandler answers a proxy asking what a token it was shown
 // grants. The request body is {"token"}; the answer is 200 with
-// {"job", "attempt", "flow"} for a live token, and 404 for any other
+// {"job", "attempt", "flow", "workstream_id"} for a live token (with
+// workstream_id defaulting to job when unset), and 404 for any other
 // or for an unreadable body. The answer never echoes the token. The
 // caller authenticates the proxy before this handler.
 func (i *Issuer) IntrospectHandler() http.Handler {
@@ -65,7 +67,11 @@ func (i *Issuer) IntrospectHandler() http.Handler {
 			http.Error(w, "unknown or ended job token", http.StatusNotFound)
 			return
 		}
+		ws := strings.TrimSpace(g.WorkstreamID)
+		if ws == "" {
+			ws = g.JobID
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(introspectReply{Job: g.JobID, Attempt: g.Attempt, Flow: g.Flow})
+		_ = json.NewEncoder(w).Encode(introspectReply{Job: g.JobID, Attempt: g.Attempt, Flow: g.Flow, WorkstreamID: ws})
 	})
 }

@@ -157,7 +157,7 @@ func (x issuerTokens) Mint(j worker.Job) (map[string]string, error) {
 	for f := range j.Flows {
 		flows = append(flows, jobtoken.Flow(f))
 	}
-	toks, err := x.i.Mint(j.ID, uint64(j.Attempt), flows)
+	toks, err := x.i.MintWithWorkstream(j.ID, j.WorkstreamID, uint64(j.Attempt), flows)
 	out := map[string]string{}
 	for f, tok := range toks {
 		out[string(f)] = tok.Reveal()
@@ -194,8 +194,16 @@ func TestIntrospectJobTokens(t *testing.T) {
 	}
 
 	status, body := introspect(t, ts, testControlToken, mcp.Token)
-	if status != http.StatusOK || body["job"] != "ONS-7" || body["attempt"] != float64(1) || body["flow"] != "mcp" {
+	if status != http.StatusOK || body["job"] != "ONS-7" || body["attempt"] != float64(1) || body["flow"] != "mcp" || body["workstream_id"] != "ONS-7" {
 		t.Fatalf("introspect = %d %v", status, body)
+	}
+	wsToks, err := issuer.MintWithWorkstream("ONS-8", "ws-payments", 2, []jobtoken.Flow{"egress"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, wsBody := introspect(t, ts, testControlToken, wsToks["egress"].Reveal())
+	if status != http.StatusOK || wsBody["job"] != "ONS-8" || wsBody["workstream_id"] != "ws-payments" {
+		t.Fatalf("introspect with workstream = %d %v", status, wsBody)
 	}
 	if status, _ := introspect(t, ts, "", mcp.Token); status != http.StatusUnauthorized {
 		t.Fatalf("introspect without the control token = %d, want 401", status)
