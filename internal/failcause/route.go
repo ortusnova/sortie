@@ -77,6 +77,12 @@ type Fault struct {
 // PersonOnly reports whether only a person can clear the fault.
 func (f Fault) PersonOnly() bool { return f.Route == RoutePlatform && f.Action != nil }
 
+// ImmediatePark reports whether the fault must park the run on its first
+// occurrence without scheduling automatic retries.
+func (f Fault) ImmediatePark() bool {
+	return f.Class == string(ClassQuotaExceeded) || f.Class == string(ClassRunawayLoop)
+}
+
 func sig(pattern string, action *ActionTemplate) FaultSignature {
 	return FaultSignature{Pattern: regexp.MustCompile(pattern), Action: action}
 }
@@ -118,6 +124,14 @@ var (
 		Action: "Correct WORKFLOW.md on {host}: the cause names the setting",
 		Where:  "WORKFLOW.md on {host}",
 	}
+	quotaExceededAction = &ActionTemplate{
+		Action: "Review the LLM spend and limit in the cause, grant a budget override on {host}, then mark this action done",
+		Where:  "Workbench or cp-egress on {host} (/v1/usage and /v1/budget-override)",
+	}
+	runawayLoopAction = &ActionTemplate{
+		Action: "Inspect the runaway loop and spend in the cause, reset the runaway lock on {host} after fixing the loop, then mark this action done",
+		Where:  "Workbench or cp-egress on {host} (/v1/usage and /v1/budget-override)",
+	}
 	unclassifiedAction = &ActionTemplate{
 		Action: "Read the cause, clear it on {host}, then mark this action done",
 		Where:  "The failed run's error detail on {host}'s Sortie dashboard",
@@ -128,6 +142,12 @@ var (
 // signature is matched against them: the first class with a matching
 // signature wins.
 var faultClasses = []FaultClass{
+	{Name: string(ClassQuotaExceeded), Route: RoutePlatform, Signatures: []FaultSignature{
+		sig(`(?i)\| quota_exceeded \||\bquota_exceeded\b`, quotaExceededAction),
+	}},
+	{Name: string(ClassRunawayLoop), Route: RoutePlatform, Signatures: []FaultSignature{
+		sig(`(?i)\| runaway_loop \||\brunaway_loop\b`, runawayLoopAction),
+	}},
 	{Name: "token_scope", Route: RoutePlatform, Signatures: []FaultSignature{
 		sig("(?i)without `?workflow`? scope", workflowScopeAction),
 		sig(`(?i)insufficient[_ ]scope|token scope=|missing (?:the )?\S+ scope|resource not accessible by (?:personal access )?token`, tokenScopeAction),

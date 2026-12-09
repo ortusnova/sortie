@@ -51,9 +51,10 @@ func (t Token) MarshalText() ([]byte, error) { return []byte(mask), nil }
 
 // Grant is what a token allows: one flow of one job's attempt.
 type Grant struct {
-	JobID   string `json:"job_id"`
-	Attempt uint64 `json:"attempt"`
-	Flow    Flow   `json:"flow"`
+	JobID        string `json:"job_id"`
+	Attempt      uint64 `json:"attempt"`
+	Flow         Flow   `json:"flow"`
+	WorkstreamID string `json:"workstream_id,omitempty"`
 }
 
 var (
@@ -95,19 +96,25 @@ func NewIssuer(flows ...Flow) *Issuer {
 // OnLeaseGrant is the matcher's lease-grant hook. It starts a new
 // attempt of jobID, ending any earlier one, and mints one token per flow.
 func (i *Issuer) OnLeaseGrant(jobID string) (map[Flow]Token, error) {
-	return i.mint(jobID, 0, i.flows)
+	return i.mint(jobID, "", 0, i.flows)
 }
 
 // Mint starts the given attempt of jobID, ending any earlier one, and
 // mints one token for each of flows. It serves a caller that numbers
 // attempts and names a job's flows itself.
 func (i *Issuer) Mint(jobID string, attempt uint64, flows []Flow) (map[Flow]Token, error) {
-	return i.mint(jobID, attempt, flows)
+	return i.mint(jobID, "", attempt, flows)
+}
+
+// MintWithWorkstream behaves like [Issuer.Mint] and attaches an optional
+// authoritative workstream identifier to every minted grant.
+func (i *Issuer) MintWithWorkstream(jobID, workstreamID string, attempt uint64, flows []Flow) (map[Flow]Token, error) {
+	return i.mint(jobID, workstreamID, attempt, flows)
 }
 
 // mint numbers the attempt one past the last it numbered when attempt
 // is zero.
-func (i *Issuer) mint(jobID string, attempt uint64, flows []Flow) (map[Flow]Token, error) {
+func (i *Issuer) mint(jobID, workstreamID string, attempt uint64, flows []Flow) (map[Flow]Token, error) {
 	out := make(map[Flow]Token, len(flows))
 	for _, f := range flows {
 		s, err := newSecret()
@@ -126,7 +133,7 @@ func (i *Issuer) mint(jobID string, attempt uint64, flows []Flow) (map[Flow]Toke
 	n := attempt
 	for f, t := range out {
 		d := hash(t.secret)
-		i.grants[d] = Grant{JobID: jobID, Attempt: n, Flow: f}
+		i.grants[d] = Grant{JobID: jobID, Attempt: n, Flow: f, WorkstreamID: workstreamID}
 		i.byJob[jobID] = append(i.byJob[jobID], d)
 	}
 	return out, nil

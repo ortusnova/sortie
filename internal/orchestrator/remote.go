@@ -243,7 +243,7 @@ func (t jobTokens) Mint(j worker.Job) (map[string]string, error) {
 	for f := range j.Flows {
 		flows = append(flows, jobtoken.Flow(f))
 	}
-	toks, err := t.issuer.Mint(j.ID, uint64(max(j.Attempt, 0)), flows)
+	toks, err := t.issuer.MintWithWorkstream(j.ID, j.WorkstreamID, uint64(max(j.Attempt, 0)), flows)
 	if err != nil {
 		return nil, err
 	}
@@ -416,10 +416,11 @@ func remoteJob(ctx context.Context, cfg config.ServiceConfig, issue domain.Issue
 	}
 	command, args := remoteAgentCommand(cfg.AgentCommand(agentKind, false), defaultCommand)
 	return worker.Job{
-		ID:       issue.Identifier,
-		Attempt:  n,
-		Priority: issue.Priority,
-		Issue:    worker.Issue{ID: issue.ID, Identifier: issue.Identifier, Title: issue.Title},
+		ID:           issue.Identifier,
+		Attempt:      n,
+		WorkstreamID: workstreamOf(issue),
+		Priority:     issue.Priority,
+		Issue:        worker.Issue{ID: issue.ID, Identifier: issue.Identifier, Title: issue.Title},
 		Requires: remoteRequires(rc, profile),
 		Flows:    maps.Clone(rc.Flows),
 		Run: worker.Run{
@@ -435,6 +436,25 @@ func remoteJob(ctx context.Context, cfg config.ServiceConfig, issue domain.Issue
 			Forge:          worker.Forge{Owners: []forge.OwnerGrant{}},
 		},
 	}
+}
+
+// workstreamOf extracts an optional workstream identifier from issue
+// metadata (a "workstream:<id>" label, else the parent issue identifier);
+// empty falls back to the job identifier at token introspection time.
+func workstreamOf(issue domain.Issue) string {
+	for _, label := range issue.Labels {
+		if id, ok := strings.CutPrefix(strings.TrimSpace(label), "workstream:"); ok {
+			if id = strings.TrimSpace(id); id != "" {
+				return id
+			}
+		}
+	}
+	if issue.Parent != nil {
+		if id := strings.TrimSpace(issue.Parent.Identifier); id != "" {
+			return id
+		}
+	}
+	return ""
 }
 
 // remoteRequires returns what a worker must declare to take a job of

@@ -36,6 +36,14 @@ const (
 	// ClassUsageLimit is a provider usage-limit refusal, which has its
 	// own wait for the reported reset.
 	ClassUsageLimit Class = "usage_limit"
+
+	// ClassQuotaExceeded is a hard spend or token quota stop from cp-egress.
+	// It is non-transient and parks the run on first occurrence.
+	ClassQuotaExceeded Class = "quota_exceeded"
+
+	// ClassRunawayLoop is a runaway rate-burst or repeated-loop stop from
+	// cp-egress. It is non-transient and parks the run on first occurrence.
+	ClassRunawayLoop Class = "runaway_loop"
 )
 
 // ClassOther is the class of a failure nothing in its chain classifies.
@@ -80,6 +88,10 @@ var serverErrorPhrases = []string{
 
 var rateLimitPhrases = []string{"rate limit", "rate-limit", "rate_limit", "ratelimit", "too many requests"}
 
+var quotaExceededPhrases = []string{"quota_exceeded", "egress quota exceeded"}
+
+var runawayLoopPhrases = []string{"runaway_loop", "egress runaway loop"}
+
 var timeoutPhrases = []string{
 	"i/o timeout", "tls handshake timeout", "connection timed out", "operation timed out",
 	"timeout awaiting response headers", "client.timeout exceeded",
@@ -95,6 +107,14 @@ var timeoutPhrases = []string{
 func Classify(err error) Class {
 	if err == nil {
 		return ClassOther
+	}
+	if classer, ok := errors.AsType[Classer](err); ok {
+		switch Class(strings.TrimSpace(classer.FailureClass())) {
+		case ClassQuotaExceeded:
+			return ClassQuotaExceeded
+		case ClassRunawayLoop:
+			return ClassRunawayLoop
+		}
 	}
 	if agentErr, ok := errors.AsType[*domain.AgentError](err); ok && agentErr.Kind == domain.ErrUsageLimit {
 		return ClassUsageLimit
@@ -147,9 +167,15 @@ func isNetworkTimeout(err error) bool {
 	return ok && netErr.Timeout()
 }
 
-// classifyText returns the transient class err's text reports, or "".
+// classifyText returns the transient or egress-stop class err's text reports, or "".
 func classifyText(text string) Class {
 	lower := strings.ToLower(text)
+	if containsAny(lower, quotaExceededPhrases) {
+		return ClassQuotaExceeded
+	}
+	if containsAny(lower, runawayLoopPhrases) {
+		return ClassRunawayLoop
+	}
 	if containsAny(lower, rateLimitPhrases) || tooManyPattern.MatchString(lower) {
 		return ClassRateLimit
 	}

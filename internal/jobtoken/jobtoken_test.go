@@ -226,8 +226,24 @@ func TestProxiesAskWhatATokenGrants(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &g); err != nil {
 		t.Fatal(err)
 	}
-	if want := map[string]any{"job": "job-a", "attempt": float64(1), "flow": "llm"}; !reflect.DeepEqual(g, want) {
+	if want := map[string]any{"job": "job-a", "attempt": float64(1), "flow": "llm", "workstream_id": "job-a"}; !reflect.DeepEqual(g, want) {
 		t.Fatalf("grant %v, want %v", g, want)
+	}
+
+	wsToks, err := i.MintWithWorkstream("job-b", "ws-42", 2, []Flow{flowLLM})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, body = ask(`{"token":"` + wsToks[flowLLM].Reveal() + `"}`)
+	if code != http.StatusOK {
+		t.Fatalf("status %d", code)
+	}
+	var wg map[string]any
+	if err := json.Unmarshal([]byte(body), &wg); err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]any{"job": "job-b", "attempt": float64(2), "flow": "llm", "workstream_id": "ws-42"}; !reflect.DeepEqual(wg, want) {
+		t.Fatalf("grant %v, want %v", wg, want)
 	}
 
 	for _, b := range []string{`{"token":"bogus"}`, `{}`, `not json`} {

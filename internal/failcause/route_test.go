@@ -22,6 +22,12 @@ func TestFaultClasses_AreAFixedList(t *testing.T) {
 		route   Route
 		entries []entry
 	}{
+		{"quota_exceeded", RoutePlatform, []entry{
+			{`(?i)\| quota_exceeded \||\bquota_exceeded\b`, true},
+		}},
+		{"runaway_loop", RoutePlatform, []entry{
+			{`(?i)\| runaway_loop \||\brunaway_loop\b`, true},
+		}},
 		{"token_scope", RoutePlatform, []entry{
 			{"(?i)without `?workflow`? scope", true},
 			{`(?i)insufficient[_ ]scope|token scope=|missing (?:the )?\S+ scope|resource not accessible by (?:personal access )?token`, true},
@@ -96,6 +102,8 @@ func TestRouteOf(t *testing.T) {
 		class string
 		route Route
 	}{
+		{"quota exceeded 429", "agent turn 1", errors.New("HTTP 429: X-Egress-Stop-Reason: quota_exceeded (spend $12.50 / limit $10.00)"), "quota_exceeded", RoutePlatform},
+		{"runaway loop 429", "agent turn 1", errors.New("HTTP 429: X-Egress-Stop-Reason: runaway_loop (30 req/min exceeded)"), "runaway_loop", RoutePlatform},
 		{"workflow scope", "export", refusal, "token_scope", RoutePlatform},
 		{"gitlab scope", "export", errors.New("ensure pull request: insufficient_scope"), "token_scope", RoutePlatform},
 		{"gitea scope", "export", errors.New("token scope=[read:repository]"), "token_scope", RoutePlatform},
@@ -144,6 +152,34 @@ func TestRouteOf_ASignatureInNoClassIsAPersonAction(t *testing.T) {
 	got := RouteOf(Sign("run", errors.New("the disk sang")))
 	if got.Class != ClassUnclassified || got.Route != RoutePlatform || !got.PersonOnly() {
 		t.Fatalf("RouteOf(unknown) = %+v, want an unclassified platform fault with a person action", got)
+	}
+}
+
+func TestEgressQuotaAndRunaway_AreNonTransientImmediatePark(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want Class
+	}{
+		{"quota_exceeded", errors.New("HTTP 429 Too Many Requests: X-Egress-Stop-Reason: quota_exceeded spend=$10.50 limit=$10.00"), ClassQuotaExceeded},
+		{"runaway_loop", errors.New("HTTP 429 Too Many Requests: X-Egress-Stop-Reason: runaway_loop"), ClassRunawayLoop},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sig := Sign("agent turn 1", tc.err)
+			if sig.Class != tc.want {
+				t.Fatalf("Sign().Class = %q, want %q", sig.Class, tc.want)
+			}
+			if sig.Transient() {
+				t.Fatalf("Sign().Transient() = true, want false")
+			}
+			fault := RouteOf(sig)
+			if fault.Class != string(tc.want) || fault.Route != RoutePlatform || !fault.PersonOnly() || !fault.ImmediatePark() {
+				t.Fatalf("RouteOf() = %+v, want non-transient immediate-park person-action platform fault", fault)
+			}
+		})
 	}
 }
 

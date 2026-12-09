@@ -570,3 +570,56 @@ func TestHandleWorkerExit_ALiveProofJobStopsOnAnOpenPlatformFault(t *testing.T) 
 		})
 	}
 }
+
+// A cp-egress quota_exceeded or runaway_loop stop is non-transient and
+// parks the run on its very first occurrence without scheduling blind
+// retries, surfacing a person-action platform fault that carries spend
+// and limit details.
+func TestHandleWorkerExit_EgressQuotaAndRunawayParkOnFirstOccurrence(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantClass string
+		wantSpend string
+	}{
+		{
+			name:      "quota_exceeded",
+			err:       errors.New("agent turn 1: HTTP 429 X-Egress-Stop-Reason: quota_exceeded (spend $12.50 / limit $10.00)"),
+			wantClass: string(failcause.ClassQuotaExceeded),
+			wantSpend: "$12.50",
+		},
+		{
+			name:      "runaway_loop",
+			err:       errors.New("agent turn 1: HTTP 429 X-Egress-Stop-Reason: runaway_loop (spend $4.20 / 30 req/min)"),
+			wantClass: string(failcause.ClassRunawayLoop),
+			wantSpend: "$4.20",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			issue := candidate("id-q", "ONS-90")
+			h, _ := faultHarness(t, issue)
+			stopRun(h, issue, tc.err)
+
+			if _, retried := h.o.state.RetryAttempts[issue.ID]; retried {
+				t.Fatalf("expected immediate park on first %s occurrence, but a retry was scheduled", tc.name)
+			}
+			faultID, held := h.o.state.FaultHolds[issue.ID]
+			if !held {
+				t.Fatalf("expected %s to hold the issue under a platform fault on first occurrence", tc.name)
+			}
+			fault := h.o.state.PlatformFaults[faultID]
+			if fault == nil || fault.Class != tc.wantClass {
+				t.Fatalf("fault = %+v, want class %q", fault, tc.wantClass)
+			}
+			if fault.Action == nil {
+				t.Fatalf("fault.Action = nil, want a person_action question")
+			}
+			if !strings.Contains(fault.Cause, tc.wantSpend) {
+				t.Errorf("fault.Cause = %q, want spend/limit detail %q", fault.Cause, tc.wantSpend)
+			}
+		})
+	}
+}
