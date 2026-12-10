@@ -45,7 +45,7 @@ The auto-merge reconcile loop imposes merge-specific dispositions on this kind. 
 
 ### 11C.4 Reconcile loop integration
 
-The auto-merge reconcile loop runs as Part G of active run reconciliation (see §8.5 Part G for the algorithm). The loop processes entries from `pending_reactions` whose kind discriminator is `"merge"`.
+The auto-merge reconcile loop runs as Part G of active run reconciliation (see §8.5 Part G for the algorithm). The loop processes entries from `pending_reactions` whose kind discriminator is `"merge"`. When invoked from the orchestrator event loop, blocking preflight-retry, review-gate, mergeability, review-decision, CI-status, click-proofs, and merge I/O executes asynchronously off the event loop via a bounded worker pool tracked by `state.TrackerOpsWg` with per-operation timeouts and per-issue in-flight deduplication (`state.AutoMergeInFlight`), serializing state transitions back onto the event loop via `runOnLoop`.
 
 The loop drops an entry whose age, measured from the entry's creation, exceeds the configured `reactions.auto_merge.watch_window_ms` (default `1800000`, thirty minutes; `0` removes the bound), and deletes the `merge`-kind attempt counter with it. The drop logs at WARN and performs no escalation, so an entry that never satisfies its preconditions produces no tracker-visible signal. The window never drops an entry whose escalation stands (§11C.6), nor, under plan control, the entry of a `sortie-review:ui` story, which ends when its pull request merges or closes.
 

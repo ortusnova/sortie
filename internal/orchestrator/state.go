@@ -1702,6 +1702,23 @@ type State struct {
 	// already logged, so the log fires at most once per issue per lifetime.
 	AutoMergeAuthLogged map[string]struct{}
 
+	// AutoMergeInFlight tracks issue IDs with an asynchronous auto-merge
+	// check or merge call currently executing off the event loop, so
+	// overlapping ticks or refreshes do not launch duplicate checks or
+	// double-merge the same pull request. Mutated only on the event loop.
+	// Runtime-only.
+	AutoMergeInFlight map[string]struct{}
+
+	// AutoMergePreflightInFlight reports whether an asynchronous one-shot
+	// auto-merge preflight retry is currently executing off the event loop.
+	// Mutated only on the event loop. Runtime-only.
+	AutoMergePreflightInFlight bool
+
+	// autoMergeSem is a lazily initialized worker semaphore used when
+	// reconcileAutoMerge runs asynchronously without an externally supplied
+	// semaphore.
+	autoMergeSem chan struct{}
+
 	// MergeCompletionTerminalDriftLogged suppresses the reload-drift warning
 	// while the merge-completion target state is no longer terminal. Cleared
 	// once the target is terminal again, so a later onset warns anew.
@@ -1865,6 +1882,7 @@ func NewState(pollIntervalMS, maxConcurrentAgents, maxTokens int, maxConcurrentB
 		ReactionReportedComments:  make(map[string]map[string]struct{}),
 		PendingReactions:          make(map[string]*PendingReaction),
 		AutoMergeAuthLogged:       make(map[string]struct{}),
+		AutoMergeInFlight:         make(map[string]struct{}),
 		TokenBudgetIncomplete:     make(map[string]struct{}),
 		DispatchBlocks:            make(map[string]DispatchBlock),
 		CriteriaReviewWarned:      make(map[string]struct{}),
