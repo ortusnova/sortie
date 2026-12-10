@@ -472,7 +472,7 @@ func remoteRequires(rc config.RemoteConfig, profile string) worker.Requires {
 	if caps == nil {
 		caps = []string{}
 	}
-	r := worker.Requires{Capabilities: caps}
+	r := worker.Requires{Capabilities: caps, Predicates: workerPredicates(requires.Predicates)}
 	if err := requires.Validate(); err != nil {
 		return r
 	}
@@ -484,6 +484,32 @@ func remoteRequires(rc config.RemoteConfig, profile string) worker.Requires {
 		return withBounds
 	}
 	return r
+}
+
+func workerPredicates(in *config.RemotePredicates) *worker.CapabilityPredicates {
+	if in == nil {
+		return nil
+	}
+	out := &worker.CapabilityPredicates{
+		GPUModel:  in.GPUModel,
+		GPUArch:   in.GPUArch,
+		OS:        in.OS,
+		Arch:      in.Arch,
+		DeployEnv: in.DeployEnv,
+	}
+	if in.Nested != nil {
+		out.Nested = new(*in.Nested)
+	}
+	if in.GPU != nil {
+		out.GPU = new(*in.GPU)
+	}
+	if in.GPUVRAMGiB != nil {
+		out.GPUVRAMGiB = new(*in.GPUVRAMGiB)
+	}
+	if out.Empty() {
+		return nil
+	}
+	return out
 }
 
 // remoteImage returns the image a job of rc's repository runs in: the
@@ -536,7 +562,11 @@ func (o *Orchestrator) workerWait(cfg config.ServiceConfig, issue domain.Issue, 
 	if ok {
 		return nil
 	}
-	return &WorkerHold{Capabilities: requires.Capabilities, Waiting: waiting}
+	return &WorkerHold{
+		Capabilities: requires.Capabilities,
+		Predicates:   requires.Predicates.Clone(),
+		Waiting:      waiting,
+	}
 }
 
 // issueRequires returns what a worker must declare to take issue's
@@ -1150,6 +1180,11 @@ func (a *remoteAttempt) adjust(r WorkerResult) WorkerResult {
 		r.Error = errors.New(outcomeReason(out))
 		r.CancelCause = nil
 		r.StoppedByCeiling = false
+		if out.Yielded && a.logger != nil {
+			a.logger.Warn("remote attempt yielded under pressure",
+				slog.String("job", a.job.ID), slog.Int("attempt", a.job.Attempt),
+				slog.String("yield_reason", out.YieldReason), slog.String("resume_snapshot_ref", out.ResumeSnapshotRef))
+		}
 	}
 	a.usageMu.Lock()
 	defer a.usageMu.Unlock()

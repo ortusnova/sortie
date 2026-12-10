@@ -1,9 +1,11 @@
 package orchestrator
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"reflect"
 	"strings"
 	"testing"
@@ -390,4 +392,99 @@ func TestRemoteDeployEnvFromTheWorkflow(t *testing.T) {
 	if err := rw.matcher.Admit("p1", other); err != nil {
 		t.Fatalf("Admit(test-b) without deploy_env = %v", err)
 	}
+}
+
+func TestRemoteRequiresPredicatesBoundsAndYieldAdjust(t *testing.T) {
+	t.Parallel()
+
+	t.Run("predicates pass through with nil Bounds when axes are flat", func(t *testing.T) {
+		cfg := remoteCfg()
+		cfg.Environment.Remote.Requires = config.RemoteRequirements{
+			Capabilities: []string{"linux"},
+			CPU:          config.Bound(2),
+			MemGiB:       config.Bound(4),
+			DiskGiB:      config.Bound(10),
+			Predicates: &config.RemotePredicates{
+				Nested:     new(true),
+				GPU:        new(true),
+				GPUModel:   "rtx-4090",
+				GPUVRAMGiB: new(24.0),
+				GPUArch:    "sm_89",
+				OS:         "linux",
+				Arch:       "x86_64",
+				DeployEnv:  "prod",
+			},
+		}
+		got := remoteRequires(cfg.Environment.Remote, "")
+		if got.Bounds != nil {
+			t.Fatalf("Bounds = %+v, want nil for flat scalar axes", got.Bounds)
+		}
+		if got.Predicates == nil || got.Predicates.Nested == nil || !*got.Predicates.Nested ||
+			got.Predicates.GPU == nil || !*got.Predicates.GPU || got.Predicates.GPUModel != "rtx-4090" ||
+			got.Predicates.GPUVRAMGiB == nil || *got.Predicates.GPUVRAMGiB != 24 ||
+			got.Predicates.GPUArch != "sm_89" || got.Predicates.OS != "linux" ||
+			got.Predicates.Arch != "x86_64" || got.Predicates.DeployEnv != "prod" {
+			t.Fatalf("Predicates = %+v", got.Predicates)
+		}
+
+		// workerWait propagates predicates into WorkerHold while Matcher rejects mismatched worker.
+		c := &remoteClock{time.Unix(0, 0)}
+		rw := newRemoteWorkers(c.now)
+		mismatch := remoteHost()
+		mismatch.DeployEnv = "dev"
+		rw.matcher.CheckIn("p1", mismatch)
+		o := &Orchestrator{remote: rw, state: &State{}}
+		hold := o.workerWait(cfg, domain.Issue{ID: "i-1", Identifier: "ONS-201"}, "")
+		if hold == nil || hold.Predicates == nil || hold.Predicates.DeployEnv != "prod" {
+			t.Fatalf("workerWait hold = %+v, want Predicates with deploy_env=prod", hold)
+		}
+	})
+
+	t.Run("ranged bounds preserve Bounds and marshal through Offer", func(t *testing.T) {
+		rc := remoteCfg().Environment.Remote
+		rc.Requires = config.RemoteRequirements{
+			CPU:     config.Bounds{Min: 2, Max: 8},
+			MemGiB:  config.Bounds{Min: 4, Max: 16},
+			DiskGiB: config.Bounds{Min: 10, Max: 40},
+		}
+		req := remoteRequires(rc, "")
+		if req.Bounds == nil || req.CPU != 2 || req.Bounds.CPU.Max != 8 || req.Bounds.MemGiB.Max != 16 || req.Bounds.DiskGiB.Max != 40 {
+			t.Fatalf("Requires = %+v", req)
+		}
+		data, err := json.Marshal(worker.Offer{Job: worker.Job{ID: "ONS-202", Attempt: 1, Requires: req}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var roundTrip worker.Offer
+		if err := json.Unmarshal(data, &roundTrip); err != nil {
+			t.Fatal(err)
+		}
+		if roundTrip.Job.Requires.Bounds == nil || roundTrip.Job.Requires.Bounds.CPU.Max != 8 {
+			t.Fatalf("roundTrip Requires = %+v", roundTrip.Job.Requires)
+		}
+	})
+
+	t.Run("adjust logs yield_reason and resume_snapshot_ref", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+		ra := &remoteAttempt{
+			job:    worker.Job{ID: "ONS-203", Attempt: 2},
+			logger: logger,
+			ended: &worker.Outcome{
+				Succeeded:         false,
+				Yielded:           true,
+				YieldReason:       "psi_mem",
+				ResumeSnapshotRef: "s3://snap/ons-203/attempt-2.tar.zst",
+			},
+		}
+		res := ra.adjust(WorkerResult{ExitKind: WorkerExitError})
+		if res.Error == nil || !strings.Contains(res.Error.Error(), "psi_mem") {
+			t.Fatalf("adjust Error = %v, want psi_mem", res.Error)
+		}
+		logLine := buf.String()
+		if !strings.Contains(logLine, `"yield_reason":"psi_mem"`) ||
+			!strings.Contains(logLine, `"resume_snapshot_ref":"s3://snap/ons-203/attempt-2.tar.zst"`) {
+			t.Fatalf("yield log missing metadata: %s", logLine)
+		}
+	})
 }

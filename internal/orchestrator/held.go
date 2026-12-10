@@ -8,6 +8,7 @@ import (
 	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/environment"
 	"github.com/sortie-ai/sortie/internal/redact"
+	"github.com/sortie-ai/sortie/internal/worker"
 )
 
 // SlotScope names which agent slot limit held a candidate.
@@ -52,18 +53,23 @@ type HeldEntry struct {
 }
 
 // WorkerHold is why no worker can take a remote job now: the
-// capabilities the job requires, and per checked-in worker what it
-// lacks, as the matcher's queue says it.
+// capabilities and predicates the job requires, and per checked-in
+// worker what it lacks, as the matcher's queue says it.
 type WorkerHold struct {
-	Capabilities []string `json:"capabilities"`
-	Waiting      []string `json:"waiting"`
+	Capabilities []string                     `json:"capabilities"`
+	Predicates   *worker.CapabilityPredicates `json:"predicates,omitempty"`
+	Waiting      []string                     `json:"waiting"`
 }
 
 func cloneWorkerHold(w *WorkerHold) *WorkerHold {
 	if w == nil {
 		return nil
 	}
-	return &WorkerHold{Capabilities: slices.Clone(w.Capabilities), Waiting: slices.Clone(w.Waiting)}
+	return &WorkerHold{
+		Capabilities: slices.Clone(w.Capabilities),
+		Predicates:   w.Predicates.Clone(),
+		Waiting:      slices.Clone(w.Waiting),
+	}
 }
 
 // HeldBlocker is a blocker that holds a candidate, with the reason the
