@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -214,18 +215,111 @@ func decodeDeclaration(r *http.Request) (Declaration, []string, []string, error)
 		}
 		d.DeployEnv = cleanText(d.DeployEnv)
 	}
+	decodePressure(raw, &d, &invalid)
 	decodeActivity(raw, &d)
 	return d, missing, invalid, nil
 }
 
-// decodeReport reads a report body: outcome and machine are required,
-// reason is free text.
-func decodeReport(r *http.Request) (Outcome, error) {
-	var body struct {
-		Outcome *string `json:"outcome"`
-		Reason  *string `json:"reason"`
-		Machine *string `json:"machine"`
+// decodePressure reads a check-in's optional live pressure and GPU
+// fields. A field that is present but malformed is named in invalid so
+// the check-in is refused cleanly without altering prior worker state;
+// absent fields leave defaults (an open gate unless deferral_reason is
+// set) so legacy check-ins and worker-daemon check-ins both succeed.
+func decodePressure(raw map[string]json.RawMessage, d *Declaration, invalid *[]string) {
+	drop := func(key string) (json.RawMessage, bool) {
+		v, ok := raw[key]
+		if !ok || isNull(v) {
+			return nil, false
+		}
+		return v, true
 	}
+	read := func(key string, dst any) bool {
+		v, ok := drop(key)
+		if !ok {
+			return false
+		}
+		if json.Unmarshal(v, dst) != nil {
+			*invalid = append(*invalid, key)
+			return false
+		}
+		return true
+	}
+	var gate bool
+	if read("pressure_gate_open", &gate) {
+		d.PressureGateOpen = &gate
+	}
+	if v, ok := drop("pressure"); ok {
+		trimmed := bytes.TrimSpace(v)
+		switch {
+		case len(trimmed) > 0 && trimmed[0] == '"':
+			var lvl string
+			if json.Unmarshal(trimmed, &lvl) != nil {
+				*invalid = append(*invalid, "pressure")
+			} else if lvl = strings.ToLower(cleanText(lvl)); !isValidPressureLevel(lvl) {
+				*invalid = append(*invalid, "pressure")
+			} else {
+				d.PressureLevel = lvl
+			}
+		case len(trimmed) > 0 && trimmed[0] == '{':
+			var p Pressure
+			if json.Unmarshal(trimmed, &p) != nil || !isFiniteNonNegative(p.CPU) || !isFiniteNonNegative(p.Mem) || !isFiniteNonNegative(p.IO) {
+				*invalid = append(*invalid, "pressure")
+			} else {
+				d.Pressure = &p
+			}
+		default:
+			*invalid = append(*invalid, "pressure")
+		}
+	}
+	if read("deferral_reason", &d.DeferralReason) {
+		d.DeferralReason = cleanText(d.DeferralReason)
+	}
+	if v, ok := drop("gpu"); ok {
+		trimmed := bytes.TrimSpace(v)
+		switch {
+		case bytes.Equal(trimmed, []byte("true")):
+			d.GPU = "true"
+		case bytes.Equal(trimmed, []byte("false")):
+			d.GPU = ""
+		case len(trimmed) > 0 && trimmed[0] == '"':
+			var gpu string
+			if json.Unmarshal(trimmed, &gpu) != nil {
+				*invalid = append(*invalid, "gpu")
+			} else {
+				d.GPU = cleanText(gpu)
+			}
+		default:
+			*invalid = append(*invalid, "gpu")
+		}
+	}
+	if read("gpu_vram_gib", &d.GPUVRAMGiB) && !isFiniteNonNegative(d.GPUVRAMGiB) {
+		d.GPUVRAMGiB = 0
+		*invalid = append(*invalid, "gpu_vram_gib")
+	}
+	if read("gpu_arch", &d.GPUArch) {
+		d.GPUArch = cleanText(d.GPUArch)
+	}
+}
+
+func isFiniteNonNegative(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
+}
+
+func isValidPressureLevel(lvl string) bool {
+	switch lvl {
+	case "", "ok", "none", "low", "moderate", "medium", "elevated", "warn", "high", "critical":
+		return true
+	}
+	return false
+}
+
+// decodeReport reads a report body: outcome and machine are required;
+// reason, the exit telemetry of allocated and peak, and a yield's reason
+// and resume snapshot are optional, so a report that sends none decodes
+// as before. A malformed telemetry object is refused, never silently
+// dropped: it is what calibrates the job's bounds.
+func decodeReport(r *http.Request) (Outcome, error) {
+	body := reportBody{}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		return Outcome{}, errors.New(`report body must be {"outcome", "reason", "machine"}`)
 	}
@@ -244,7 +338,76 @@ func decodeReport(r *http.Request) (Outcome, error) {
 	if body.Reason != nil {
 		out.Reason = *body.Reason
 	}
+	if g := body.Allocated; g != nil {
+		for _, item := range []struct {
+			axis string
+			v    *float64
+		}{{"allocated.cpu", g.CPU}, {"allocated.mem_gib", g.MemGiB}, {"allocated.disk_gib", g.DiskGiB}} {
+			if item.v != nil && !isFiniteNonNegative(*item.v) {
+				return Outcome{}, errors.New(item.axis + " must not be negative")
+			}
+		}
+		out.Allocated = &Grant{CPU: zeroIfNil(g.CPU), MemGiB: zeroIfNil(g.MemGiB), DiskGiB: zeroIfNil(g.DiskGiB)}
+	}
+	if p := body.Peak; p != nil {
+		for _, item := range []struct {
+			axis string
+			v    *float64
+		}{{"peak.cpu_peak", p.CPUPeak}, {"peak.mem_peak_gib", p.MemPeakGiB}, {"peak.disk_peak_gib", p.DiskPeakGiB}} {
+			if item.v != nil && !isFiniteNonNegative(*item.v) {
+				return Outcome{}, errors.New(item.axis + " must not be negative")
+			}
+		}
+		out.Peak = &Peak{CPUPeak: zeroIfNil(p.CPUPeak), MemPeakGiB: zeroIfNil(p.MemPeakGiB), DiskPeakGiB: zeroIfNil(p.DiskPeakGiB)}
+	}
+	if body.Yielded != nil {
+		out.Yielded = *body.Yielded
+	}
+	if body.YieldReason != nil {
+		out.YieldReason = cleanText(*body.YieldReason)
+	}
+	if body.ResumeSnapshotRef != nil {
+		out.ResumeSnapshotRef = cleanBoundedText(*body.ResumeSnapshotRef, maxSnapshotRef)
+	}
 	return out, nil
+}
+
+// reportBody is the JSON body of a report. Its telemetry is pointers so
+// a report that sends none is told apart from one of zeros, and so a
+// malformed sub-object is refused rather than read as empty.
+type reportBody struct {
+	Outcome           *string      `json:"outcome"`
+	Reason            *string      `json:"reason"`
+	Machine           *string      `json:"machine"`
+	Allocated         *ReportGrant `json:"allocated"`
+	Peak              *ReportPeak  `json:"peak"`
+	Yielded           *bool        `json:"yielded"`
+	YieldReason       *string      `json:"yield_reason"`
+	ResumeSnapshotRef *string      `json:"resume_snapshot_ref"`
+}
+
+// ReportGrant is a report's allocated telemetry: what the placement
+// granted the job on each axis.
+type ReportGrant struct {
+	CPU     *float64 `json:"cpu"`
+	MemGiB  *float64 `json:"mem_gib"`
+	DiskGiB *float64 `json:"disk_gib"`
+}
+
+// ReportPeak is a report's peak telemetry: what the job's machine used
+// at its height.
+type ReportPeak struct {
+	CPUPeak     *float64 `json:"cpu_peak"`
+	MemPeakGiB  *float64 `json:"mem_peak_gib"`
+	DiskPeakGiB *float64 `json:"disk_peak_gib"`
+}
+
+// zeroIfNil returns v, or zero when the report omits it.
+func zeroIfNil(v *float64) float64 {
+	if v == nil {
+		return 0
+	}
+	return *v
 }
 
 func nonNil(s []string) []string {

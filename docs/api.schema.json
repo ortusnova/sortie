@@ -391,6 +391,40 @@
       ],
       "type": "object"
     },
+    "Axes": {
+      "properties": {
+        "cpu": {
+          "$ref": "#/$defs/Bound"
+        },
+        "disk_gib": {
+          "$ref": "#/$defs/Bound"
+        },
+        "mem_gib": {
+          "$ref": "#/$defs/Bound"
+        }
+      },
+      "required": [
+        "cpu",
+        "mem_gib",
+        "disk_gib"
+      ],
+      "type": "object"
+    },
+    "Bound": {
+      "properties": {
+        "max": {
+          "type": "number"
+        },
+        "min": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "min",
+        "max"
+      ],
+      "type": "object"
+    },
     "BrokerInfo": {
       "properties": {
         "http_url": {
@@ -592,6 +626,36 @@
         "status_text",
         "status_text_full"
       ],
+      "type": "object"
+    },
+    "CapabilityPredicates": {
+      "properties": {
+        "arch": {
+          "type": "string"
+        },
+        "deploy_env": {
+          "type": "string"
+        },
+        "gpu": {
+          "type": "boolean"
+        },
+        "gpu_arch": {
+          "type": "string"
+        },
+        "gpu_model": {
+          "type": "string"
+        },
+        "gpu_vram_gib": {
+          "type": "number"
+        },
+        "nested": {
+          "type": "boolean"
+        },
+        "os": {
+          "type": "string"
+        }
+      },
+      "required": [],
       "type": "object"
     },
     "Capacity": {
@@ -877,11 +941,23 @@
           },
           "type": "array"
         },
+        "deferral_reason": {
+          "type": "string"
+        },
         "deploy_env": {
           "type": "string"
         },
         "free": {
           "$ref": "#/$defs/Free"
+        },
+        "gpu": {
+          "type": "string"
+        },
+        "gpu_arch": {
+          "type": "string"
+        },
+        "gpu_vram_gib": {
+          "type": "number"
         },
         "kvm": {
           "type": "boolean"
@@ -890,6 +966,15 @@
           "type": "boolean"
         },
         "os": {
+          "type": "string"
+        },
+        "pressure": {
+          "$ref": "#/$defs/Pressure"
+        },
+        "pressure_gate_open": {
+          "type": "boolean"
+        },
+        "pressure_level": {
           "type": "string"
         },
         "run_slots": {
@@ -2810,6 +2895,25 @@
       ],
       "type": "object"
     },
+    "Peak": {
+      "properties": {
+        "cpu_peak": {
+          "type": "number"
+        },
+        "disk_peak_gib": {
+          "type": "number"
+        },
+        "mem_peak_gib": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "cpu_peak",
+        "mem_peak_gib",
+        "disk_peak_gib"
+      ],
+      "type": "object"
+    },
     "PendingReactionResponse": {
       "properties": {
         "agent_kind": {
@@ -3218,6 +3322,59 @@
       "required": [
         "result",
         "continuations"
+      ],
+      "type": "object"
+    },
+    "Pressure": {
+      "properties": {
+        "cpu": {
+          "type": "number"
+        },
+        "io": {
+          "type": "number"
+        },
+        "mem": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "cpu",
+        "mem",
+        "io"
+      ],
+      "type": "object"
+    },
+    "PressureView": {
+      "properties": {
+        "cpu": {
+          "type": "number"
+        },
+        "deferral_reason": {
+          "type": "string"
+        },
+        "gate_open": {
+          "type": "boolean"
+        },
+        "io": {
+          "type": "number"
+        },
+        "listeners": {
+          "type": "boolean"
+        },
+        "mem": {
+          "type": "number"
+        },
+        "score": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "listeners",
+        "cpu",
+        "mem",
+        "io",
+        "score",
+        "gate_open"
       ],
       "type": "object"
     },
@@ -3753,6 +3910,9 @@
     },
     "Requires": {
       "properties": {
+        "bounds": {
+          "$ref": "#/$defs/Axes"
+        },
         "capabilities": {
           "anyOf": [
             {
@@ -3774,6 +3934,9 @@
         },
         "mem_gib": {
           "type": "number"
+        },
+        "predicates": {
+          "$ref": "#/$defs/CapabilityPredicates"
         }
       },
       "required": [
@@ -4395,6 +4558,40 @@
         "stage_chain",
         "issue_outcome",
         "pr_loop"
+      ],
+      "type": "object"
+    },
+    "RunTelemetry": {
+      "properties": {
+        "attempt": {
+          "type": "integer"
+        },
+        "cpu": {
+          "type": "number"
+        },
+        "disk_gib": {
+          "type": "number"
+        },
+        "job": {
+          "type": "string"
+        },
+        "mem_gib": {
+          "type": "number"
+        },
+        "peak": {
+          "$ref": "#/$defs/Peak"
+        },
+        "requested": {
+          "$ref": "#/$defs/Axes"
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "cpu",
+        "mem_gib",
+        "disk_gib",
+        "requested"
       ],
       "type": "object"
     },
@@ -7890,6 +8087,22 @@
         "last_check_in": {
           "format": "date-time",
           "type": "string"
+        },
+        "pressure": {
+          "$ref": "#/$defs/PressureView"
+        },
+        "runs": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/RunTelemetry"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -7897,6 +8110,8 @@
         "declaration",
         "last_check_in",
         "available",
+        "pressure",
+        "runs",
         "gone"
       ],
       "type": "object"
@@ -7915,6 +8130,9 @@
               "type": "null"
             }
           ]
+        },
+        "predicates": {
+          "$ref": "#/$defs/CapabilityPredicates"
         },
         "waiting": {
           "anyOf": [

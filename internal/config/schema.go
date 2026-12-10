@@ -24,6 +24,8 @@ const (
 	FieldSequence                          // []any (YAML sequence of maps or scalars)
 	FieldStringOrList                      // string scalar or []any (YAML sequence)
 	FieldNumber                            // integer, float, or string-encoded number
+	FieldNumberOrMap                       // number scalar or map[string]any
+	FieldBoolOrString                      // boolean or string scalar
 )
 
 // FieldDef describes a single known configuration field within a section.
@@ -809,6 +811,18 @@ func typeMatches(v any, ft FieldType) bool {
 	case FieldNumber:
 		_, err := coerceFloat(v)
 		return err == nil
+	case FieldNumberOrMap:
+		if _, ok := v.(map[string]any); ok {
+			return true
+		}
+		_, err := coerceFloat(v)
+		return err == nil
+	case FieldBoolOrString:
+		switch v.(type) {
+		case bool, string:
+			return true
+		}
+		return false
 	default:
 		return false
 	}
@@ -823,6 +837,10 @@ func typeName(ft FieldType) string {
 		return "integer"
 	case FieldNumber:
 		return "number"
+	case FieldNumberOrMap:
+		return "number or map"
+	case FieldBoolOrString:
+		return "bool or string"
 	case FieldBool:
 		return "bool"
 	case FieldStringList:

@@ -16,7 +16,7 @@ import (
 // machine: its own image, and a worker with nested virtualization.
 var nestedProfile = config.JobProfile{
 	Image:    "live-proof.smolmachine",
-	Requires: config.RemoteRequirements{Capabilities: []string{"nested"}, CPU: 4, MemGiB: 8, DiskGiB: 40},
+	Requires: config.RemoteRequirements{Capabilities: []string{"nested"}, CPU: config.Bound(4), MemGiB: config.Bound(8), DiskGiB: config.Bound(40)},
 }
 
 func profileCfg() config.ServiceConfig {
@@ -47,7 +47,7 @@ func TestRemoteJobRunsWithItsJobProfile(t *testing.T) {
 		"no image": withJobProfile(context.Background(), "bare"),
 	} {
 		c := profileCfg()
-		c.Environment.Remote.Profiles["bare"] = config.JobProfile{Requires: config.RemoteRequirements{Capabilities: []string{"linux"}, CPU: 2, MemGiB: 4, DiskGiB: 10}}
+		c.Environment.Remote.Profiles["bare"] = config.JobProfile{Requires: config.RemoteRequirements{Capabilities: []string{"linux"}, CPU: config.Bound(2), MemGiB: config.Bound(4), DiskGiB: config.Bound(10)}}
 		j := remoteJob(ctx, c, issue, nil, "claude-code", "claude")
 		if j.Run.Image != "ghcr.io/ortusnova/agent:1" {
 			t.Errorf("%s: image = %q, want the repository's", name, j.Run.Image)

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/url"
 	"path/filepath"
 	"regexp"
@@ -32,15 +33,27 @@ const (
 // an offer documents them. Each needs a URL in environment.remote.flows.
 var RemoteFlows = []string{"stdio", "egress", "mcp", "bundles", "usage"}
 
+var remoteBoundFields = []FieldDef{
+	{Name: "min", Type: FieldNumber},
+	{Name: "max", Type: FieldNumber},
+}
+
 // remoteSchemaFields are the known keys of environment.remote.
 var remoteSchemaFields = []FieldDef{
 	{Name: "image", Type: FieldString},
 	{Name: "backend", Type: FieldString},
 	{Name: "requires", Type: FieldMap, Nested: []FieldDef{
 		{Name: "capabilities", Type: FieldStringList},
-		{Name: "cpu", Type: FieldNumber},
-		{Name: "mem_gib", Type: FieldNumber},
-		{Name: "disk_gib", Type: FieldNumber},
+		{Name: "nested", Type: FieldBool},
+		{Name: "gpu", Type: FieldBoolOrString},
+		{Name: "gpu_vram_gib", Type: FieldNumber},
+		{Name: "gpu_arch", Type: FieldString},
+		{Name: "os", Type: FieldString},
+		{Name: "arch", Type: FieldString},
+		{Name: "deploy_env", Type: FieldString},
+		{Name: "cpu", Type: FieldNumberOrMap, Nested: remoteBoundFields},
+		{Name: "mem_gib", Type: FieldNumberOrMap, Nested: remoteBoundFields},
+		{Name: "disk_gib", Type: FieldNumberOrMap, Nested: remoteBoundFields},
 	}},
 	{Name: "credentials", Type: FieldSequence},
 	{Name: "flows", Type: FieldMap, Nested: func() []FieldDef {
@@ -213,12 +226,142 @@ type ForgeGate struct {
 }
 
 // RemoteRequirements is what each remote job needs of a worker: every
-// capability listed, and at least the CPUs, memory and disk free.
+// capability listed, every structured capability predicate, and on each of
+// three independent resource axes at least the bound's minimum free. The
+// axes sit strictly apart from the capabilities: a capability never
+// raises or lowers a bound.
 type RemoteRequirements struct {
 	Capabilities []string
-	CPU          float64
-	MemGiB       float64
-	DiskGiB      float64
+	// Predicates holds optional structured capability predicates; nil when
+	// none are configured.
+	Predicates *RemotePredicates
+	// CPU, MemGiB and DiskGiB are each the least a job is admitted with;
+	// a flat scalar written in the workflow has Min == Max.
+	CPU     Bounds
+	MemGiB  Bounds
+	DiskGiB Bounds
+}
+
+// RemotePredicates holds structured capability predicates parsed from a
+// workflow's requires block. Each is a hard eligibility test on workers
+// and never alters resource bounds.
+type RemotePredicates struct {
+	Nested     *bool
+	GPU        *bool
+	GPUModel   string
+	GPUVRAMGiB *float64
+	GPUArch    string
+	OS         string
+	Arch       string
+	DeployEnv  string
+}
+
+// Bounds is one resource axis of a job's requirements, as a workflow
+// writes it: a flat scalar, which sets Min and Max alike, or a mapping
+// {min, max}, which asks for min free and may take up to max when the
+// worker has the room to spare. Neither may be negative, nor max below
+// min, and both must be finite.
+type Bounds struct {
+	// Min is the least a job is admitted with.
+	Min float64
+	// Max is the most a job may take when its worker has room to spare.
+	Max float64
+}
+
+// Bound returns the bounds a flat scalar sets: min == max == n.
+func Bound(n float64) Bounds { return Bounds{Min: n, Max: n} }
+
+// Validate checks the resource axes and capability predicates of a
+// requirement that was built rather than read from a workflow.
+func (r RemoteRequirements) Validate() error {
+	for _, axis := range []struct {
+		field string
+		b     Bounds
+	}{{remoteField + ".requires.cpu", r.CPU}, {remoteField + ".requires.mem_gib", r.MemGiB},
+		{remoteField + ".requires.disk_gib", r.DiskGiB}} {
+		if !axis.b.Valid() {
+			return &ConfigError{Field: axis.field, Message: fmt.Sprintf("needs finite 0 <= min <= max, got {min: %v, max: %v}", axis.b.Min, axis.b.Max)}
+		}
+	}
+	if r.Predicates != nil {
+		return r.Predicates.validate(remoteField + ".requires")
+	}
+	return nil
+}
+
+func (p RemotePredicates) validate(field string) error {
+	if p.GPUVRAMGiB != nil {
+		v := *p.GPUVRAMGiB
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return &ConfigError{Field: field + ".gpu_vram_gib", Message: fmt.Sprintf("must be a finite non-negative number, got %v", v)}
+		}
+	}
+	for _, s := range []struct {
+		key string
+		val string
+	}{{"gpu_model", p.GPUModel}, {"gpu_arch", p.GPUArch}, {"os", p.OS}, {"arch", p.Arch}, {"deploy_env", p.DeployEnv}} {
+		if s.val != "" && strings.TrimSpace(s.val) != s.val {
+			return &ConfigError{Field: field + "." + s.key, Message: fmt.Sprintf("must not have surrounding spaces, got %q", s.val)}
+		}
+	}
+	if p.GPU != nil && !*p.GPU && (p.GPUModel != "" || (p.GPUVRAMGiB != nil && *p.GPUVRAMGiB > 0) || p.GPUArch != "") {
+		return &ConfigError{Field: field + ".gpu", Message: "cannot forbid a GPU while requiring GPU model, VRAM, or architecture"}
+	}
+	return nil
+}
+
+// Valid reports whether b is a finite bound a job may run with.
+func (b Bounds) Valid() bool {
+	return !math.IsNaN(b.Min) && !math.IsInf(b.Min, 0) &&
+		!math.IsNaN(b.Max) && !math.IsInf(b.Max, 0) &&
+		b.Min >= 0 && b.Max >= b.Min
+}
+
+// remoteBoundsKeys are the keys of a {min, max} bound.
+var remoteBoundsKeys = []string{"min", "max"}
+
+// parseRemoteBounds reads one resource axis of a requires mapping: a flat
+// scalar, which normalizes to min == max, or a {min, max} mapping.
+func parseRemoteBounds(raw any, field string) (Bounds, error) {
+	switch v := raw.(type) {
+	case nil:
+		return Bounds{}, nil
+	case map[string]any:
+		if err := refuseUnknownKeys(v, field, remoteBoundsKeys); err != nil {
+			return Bounds{}, err
+		}
+		var b Bounds
+		for _, end := range []struct {
+			key string
+			dst *float64
+		}{{"min", &b.Min}, {"max", &b.Max}} {
+			raw, exists := v[end.key]
+			if !exists || raw == nil {
+				return Bounds{}, &ConfigError{Field: field + "." + end.key, Message: "is required: a bound names both min and max"}
+			}
+			n, ok := number(raw)
+			if !ok {
+				return Bounds{}, typeError(field+"."+end.key, "number", raw)
+			}
+			*end.dst = n
+		}
+		if !b.Valid() {
+			return Bounds{}, &ConfigError{Field: field, Message: fmt.Sprintf("needs finite 0 <= min <= max, got {min: %v, max: %v}", b.Min, b.Max)}
+		}
+		return b, nil
+	default:
+		n, ok := number(raw)
+		if !ok {
+			return Bounds{}, typeError(field, "number or mapping {min, max}", raw)
+		}
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return Bounds{}, &ConfigError{Field: field, Message: fmt.Sprintf("must be finite, got %v", n)}
+		}
+		if n < 0 {
+			return Bounds{}, &ConfigError{Field: field, Message: fmt.Sprintf("must not be negative, got %v", n)}
+		}
+		return Bounds{Min: n, Max: n}, nil
+	}
 }
 
 // RemoteCredential names a credential the agent needs under the remote
@@ -485,6 +628,11 @@ func (c EnvironmentConfig) RepositoryField(i int) string {
 	return c.Remote.repositoryField(i)
 }
 
+var remoteRequiresKeys = []string{
+	"capabilities", "nested", "gpu", "gpu_vram_gib", "gpu_arch", "os", "arch", "deploy_env",
+	"cpu", "mem_gib", "disk_gib",
+}
+
 // parseRemoteRequirements reads the requires mapping at field: that of
 // environment.remote or of one of its repositories.
 func parseRemoteRequirements(value any, field string) (RemoteRequirements, error) {
@@ -496,10 +644,8 @@ func parseRemoteRequirements(value any, field string) (RemoteRequirements, error
 	if !ok {
 		return req, typeError(field, "mapping", value)
 	}
-	for key := range m {
-		if !slices.Contains([]string{"capabilities", "cpu", "mem_gib", "disk_gib"}, key) {
-			return req, &ConfigError{Field: field + "." + key, Message: "unknown key; valid: capabilities, cpu, mem_gib, disk_gib"}
-		}
+	if err := refuseUnknownKeys(m, field, remoteRequiresKeys); err != nil {
+		return req, err
 	}
 	if raw, exists := m["capabilities"]; exists && raw != nil {
 		items, ok := raw.([]any)
@@ -514,24 +660,84 @@ func parseRemoteRequirements(value any, field string) (RemoteRequirements, error
 			req.Capabilities = append(req.Capabilities, s)
 		}
 	}
-	for _, size := range []struct {
+	preds, err := parseRemotePredicates(m, field)
+	if err != nil {
+		return req, err
+	}
+	req.Predicates = preds
+	for _, axis := range []struct {
 		key string
-		dst *float64
+		dst *Bounds
 	}{{"cpu", &req.CPU}, {"mem_gib", &req.MemGiB}, {"disk_gib", &req.DiskGiB}} {
-		raw, exists := m[size.key]
-		if !exists || raw == nil {
-			continue
+		b, err := parseRemoteBounds(m[axis.key], field+"."+axis.key)
+		if err != nil {
+			return req, err
 		}
-		n, ok := number(raw)
-		if !ok {
-			return req, typeError(field+"."+size.key, "number", raw)
-		}
-		if n < 0 {
-			return req, &ConfigError{Field: field + "." + size.key, Message: fmt.Sprintf("must not be negative, got %v", n)}
-		}
-		*size.dst = n
+		*axis.dst = b
 	}
 	return req, nil
+}
+
+func parseRemotePredicates(m map[string]any, field string) (*RemotePredicates, error) {
+	var p RemotePredicates
+	hasAny := false
+	if raw, exists := m["nested"]; exists && raw != nil {
+		b, ok := raw.(bool)
+		if !ok {
+			return nil, typeError(field+".nested", "boolean", raw)
+		}
+		p.Nested = &b
+		hasAny = true
+	}
+	if raw, exists := m["gpu"]; exists && raw != nil {
+		switch v := raw.(type) {
+		case bool:
+			p.GPU = &v
+		case string:
+			if v == "" || strings.TrimSpace(v) != v {
+				return nil, &ConfigError{Field: field + ".gpu", Message: fmt.Sprintf("must be a non-empty GPU model without surrounding spaces, got %q", v)}
+			}
+			t := true
+			p.GPU = &t
+			if !strings.EqualFold(v, "any") {
+				p.GPUModel = v
+			}
+		default:
+			return nil, typeError(field+".gpu", "boolean or string", raw)
+		}
+		hasAny = true
+	}
+	if raw, exists := m["gpu_vram_gib"]; exists && raw != nil {
+		n, ok := number(raw)
+		if !ok {
+			return nil, typeError(field+".gpu_vram_gib", "number", raw)
+		}
+		p.GPUVRAMGiB = &n
+		hasAny = true
+	}
+	for _, sf := range []struct {
+		key string
+		dst *string
+	}{{"gpu_arch", &p.GPUArch}, {"os", &p.OS}, {"arch", &p.Arch}, {"deploy_env", &p.DeployEnv}} {
+		s, present, err := requireStringField(m, sf.key, field+"."+sf.key)
+		if err != nil {
+			return nil, err
+		}
+		if present {
+			if s == "" || strings.TrimSpace(s) != s {
+				return nil, &ConfigError{Field: field + "." + sf.key, Message: fmt.Sprintf("must be a non-empty string without surrounding spaces, got %q", s)}
+			}
+			*sf.dst = s
+			hasAny = true
+		}
+	}
+	if !hasAny {
+		return nil, nil
+	}
+	if err := p.validate(field); err != nil {
+		return nil, err
+	}
+	return &p, nil
 }
 
 // number reads an integer, a float or a string-encoded number, as

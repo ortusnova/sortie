@@ -432,9 +432,9 @@ func (o *Orchestrator) startHandoffPart(ctx context.Context, cfg config.ServiceC
 			o.raiseHandoffFault(ctx, p, PlatformFaultClassHandoffUnplaced,
 				"Sortie runs no workers, so no worker can run the check "+p.ID+" of "+p.Identifier+" needs.",
 				handoffRunAction(p), now)
-		case !matcher.Capable(requires.Capabilities):
+		case !matcher.CapableRequires(requires):
 			o.raiseHandoffFault(ctx, p, PlatformFaultClassHandoffUnplaced,
-				"No checked-in worker declares "+strings.Join(requires.Capabilities, ", ")+", which the check "+p.ID+" of "+p.Identifier+" needs.",
+				"No checked-in worker declares "+strings.Join(requires.CapabilityLabels(), ", ")+", which the check "+p.ID+" of "+p.Identifier+" needs.",
 				handoffRunAction(p), now)
 		default:
 			o.submitHandoffJob(ctx, cfg, matcher, p, requires, now)
@@ -756,7 +756,7 @@ func (o *Orchestrator) liftHandoffRefusal(ctx context.Context, cfg config.Servic
 		return false
 	}
 	matcher := o.Workers()
-	if matcher == nil || !matcher.Capable(o.handoffJobRequires(cfg, p).Capabilities) {
+	if matcher == nil || !matcher.CapableRequires(o.handoffJobRequires(cfg, p)) {
 		return false
 	}
 	if _, resolved := applyFaultCheck(ctx, o.state, o.store, f.ID, nil, now, o.logger); !resolved {

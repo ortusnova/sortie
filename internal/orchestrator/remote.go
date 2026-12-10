@@ -472,7 +472,44 @@ func remoteRequires(rc config.RemoteConfig, profile string) worker.Requires {
 	if caps == nil {
 		caps = []string{}
 	}
-	return worker.Requires{Capabilities: caps, CPU: requires.CPU, MemGiB: requires.MemGiB, DiskGiB: requires.DiskGiB}
+	r := worker.Requires{Capabilities: caps, Predicates: workerPredicates(requires.Predicates)}
+	if err := requires.Validate(); err != nil {
+		return r
+	}
+	if withBounds, err := r.WithBounds(worker.Axes{
+		CPU:     worker.Bound{Min: requires.CPU.Min, Max: requires.CPU.Max},
+		MemGiB:  worker.Bound{Min: requires.MemGiB.Min, Max: requires.MemGiB.Max},
+		DiskGiB: worker.Bound{Min: requires.DiskGiB.Min, Max: requires.DiskGiB.Max},
+	}); err == nil {
+		return withBounds
+	}
+	return r
+}
+
+func workerPredicates(in *config.RemotePredicates) *worker.CapabilityPredicates {
+	if in == nil {
+		return nil
+	}
+	out := &worker.CapabilityPredicates{
+		GPUModel:  in.GPUModel,
+		GPUArch:   in.GPUArch,
+		OS:        in.OS,
+		Arch:      in.Arch,
+		DeployEnv: in.DeployEnv,
+	}
+	if in.Nested != nil {
+		out.Nested = new(*in.Nested)
+	}
+	if in.GPU != nil {
+		out.GPU = new(*in.GPU)
+	}
+	if in.GPUVRAMGiB != nil {
+		out.GPUVRAMGiB = new(*in.GPUVRAMGiB)
+	}
+	if out.Empty() {
+		return nil
+	}
+	return out
 }
 
 // remoteImage returns the image a job of rc's repository runs in: the
@@ -525,7 +562,11 @@ func (o *Orchestrator) workerWait(cfg config.ServiceConfig, issue domain.Issue, 
 	if ok {
 		return nil
 	}
-	return &WorkerHold{Capabilities: requires.Capabilities, Waiting: waiting}
+	return &WorkerHold{
+		Capabilities: requires.Capabilities,
+		Predicates:   requires.Predicates.Clone(),
+		Waiting:      waiting,
+	}
 }
 
 // issueRequires returns what a worker must declare to take issue's
@@ -1030,6 +1071,13 @@ func outcomeReason(out worker.Outcome) string {
 	case out.Succeeded:
 		return "the worker reported the attempt succeeded"
 	}
+	if out.Yielded {
+		why := out.YieldReason
+		if why == "" {
+			why = "pressure"
+		}
+		return "the worker yielded the attempt under " + why
+	}
 	return "worker reported failure"
 }
 
@@ -1132,6 +1180,11 @@ func (a *remoteAttempt) adjust(r WorkerResult) WorkerResult {
 		r.Error = errors.New(outcomeReason(out))
 		r.CancelCause = nil
 		r.StoppedByCeiling = false
+		if out.Yielded && a.logger != nil {
+			a.logger.Warn("remote attempt yielded under pressure",
+				slog.String("job", a.job.ID), slog.Int("attempt", a.job.Attempt),
+				slog.String("yield_reason", out.YieldReason), slog.String("resume_snapshot_ref", out.ResumeSnapshotRef))
+		}
 	}
 	a.usageMu.Lock()
 	defer a.usageMu.Unlock()

@@ -108,7 +108,7 @@ func TestARunningRemoteJob(t *testing.T) {
 		t.Fatalf("lease = %v", l)
 	}
 	queue, _ := ws["queue"].([]any)
-	if len(queue) != 1 || !strings.Contains(queue[0].(map[string]any)["waiting"].([]any)[0].(string), "gpu") {
+	if len(queue) != 1 || !strings.Contains(strings.ToLower(queue[0].(map[string]any)["waiting"].([]any)[0].(string)), "gpu") {
 		t.Fatalf("queue = %v", ws["queue"])
 	}
 }

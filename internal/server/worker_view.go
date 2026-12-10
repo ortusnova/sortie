@@ -261,7 +261,7 @@ func (s *Server) waitsOf(resp *stateResponse, hostName string) []waitResponse {
 // says it of a queued job: Sortie dispatches it only once a worker can.
 func workerWait(identifier string, wait *workerWaitResponse, since time.Time, workers []worker.Worker) waitResponse {
 	return queueWait(worker.Queued{Job: worker.Job{ID: identifier, Issue: worker.Issue{Identifier: identifier},
-		Requires: worker.Requires{Capabilities: wait.Capabilities}}, QueuedAt: since, Waiting: wait.Waiting}, workers)
+		Requires: worker.Requires{Capabilities: wait.Capabilities, Predicates: wait.Predicates}}, QueuedAt: since, Waiting: wait.Waiting}, workers)
 }
 
 func workersOf(resp *stateResponse) []worker.Worker {
@@ -276,7 +276,7 @@ func workersOf(resp *stateResponse) []worker.Worker {
 func queueWait(q worker.Queued, workers []worker.Worker) waitResponse {
 	var capable []string
 	for _, w := range workers {
-		if hasAll(w.Declaration, q.Job.Requires.Capabilities) {
+		if w.Declaration.Satisfies(q.Job.Requires) {
 			capable = append(capable, w.ID)
 		}
 	}
@@ -287,8 +287,9 @@ func queueWait(q worker.Queued, workers []worker.Worker) waitResponse {
 	}
 	if len(capable) == 0 {
 		w.Kind = waitCapability
-		w.Release = "a worker checks in that has " + strings.Join(q.Job.Requires.Capabilities, ", ")
-		if len(q.Job.Requires.Capabilities) == 0 {
+		reqLabels := q.Job.Requires.CapabilityLabels()
+		w.Release = "a worker checks in that has " + strings.Join(reqLabels, ", ")
+		if len(reqLabels) == 0 {
 			w.Release = "a worker checks in"
 		}
 		return w
@@ -299,17 +300,6 @@ func queueWait(q worker.Queued, workers []worker.Worker) waitResponse {
 		w.Release = "worker " + capable[0] + " frees a slot"
 	}
 	return w
-}
-
-func hasAll(d worker.Declaration, caps []string) bool {
-	for _, c := range caps {
-		switch {
-		case c == "kvm" && d.KVM, c == "nested" && d.Nested, c == d.OS, c == d.Arch, slices.Contains(d.Backends, c):
-		default:
-			return false
-		}
-	}
-	return true
 }
 
 // runsByWorker counts the running rows on each worker.

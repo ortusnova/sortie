@@ -317,6 +317,15 @@ func TestWorkflowShape_ShowsTheRepositoriesEachSortieRuns(t *testing.T) {
 }
 
 // Under the remote kind, config.repositories serves what a worker must
+// ret returns r with its resource axes set to axes.
+func ret(r *worker.Requires, axes worker.Axes) *worker.Requires {
+	bounded, err := r.WithBounds(axes)
+	if err != nil {
+		panic(err)
+	}
+	return &bounded
+}
+
 // declare to take a job of each repository, the backend among the
 // capabilities, so a client can match a queued job to the workers before
 // Sortie offers it; any other kind configures no repository.
@@ -324,18 +333,18 @@ func TestWorkflowShape_ServesWhatEachRepositoryRequires(t *testing.T) {
 	t.Parallel()
 
 	homelab := routedRepository("homelab", false)
-	homelab.Requires = &config.RemoteRequirements{Capabilities: []string{"kvm", "nested"}, CPU: 4, MemGiB: 16, DiskGiB: 80}
+	homelab.Requires = &config.RemoteRequirements{Capabilities: []string{"kvm", "nested"}, CPU: config.Bound(4), MemGiB: config.Bound(16), DiskGiB: config.Bound(80)}
 	sortie := routedRepository("sortie", false)
 	env := config.EnvironmentConfig{Kind: config.EnvironmentKindRemote, Remote: config.RemoteConfig{
-		Backend: "smolvm", Requires: config.RemoteRequirements{CPU: 2, MemGiB: 4},
+		Backend: "smolvm", Requires: config.RemoteRequirements{CPU: config.Bound(2), MemGiB: config.Bound(4)},
 		Repositories: []config.Repository{sortie, homelab}, DefaultRepository: "sortie",
 	}}
 	env.Remote.Repository = &env.Remote.Repositories[0]
 
 	got := shapeRepositories(env)
 	want := []ShapeRepository{
-		{Name: "sortie", Dispatch: true, Default: true, Requires: &worker.Requires{Capabilities: []string{"smolvm"}, CPU: 2, MemGiB: 4}},
-		{Name: "homelab", Dispatch: true, Requires: &worker.Requires{Capabilities: []string{"kvm", "nested", "smolvm"}, CPU: 4, MemGiB: 16, DiskGiB: 80}},
+		{Name: "sortie", Dispatch: true, Default: true, Requires: ret(&worker.Requires{Capabilities: []string{"smolvm"}}, worker.Axes{CPU: worker.Bound{Min: 2, Max: 2}, MemGiB: worker.Bound{Min: 4, Max: 4}})},
+		{Name: "homelab", Dispatch: true, Requires: ret(&worker.Requires{Capabilities: []string{"kvm", "nested", "smolvm"}}, worker.Axes{CPU: worker.Bound{Min: 4, Max: 4}, MemGiB: worker.Bound{Min: 16, Max: 16}, DiskGiB: worker.Bound{Min: 80, Max: 80}})},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("remote repositories = %+v, want %+v", got, want)
