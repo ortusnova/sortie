@@ -421,8 +421,8 @@ func remoteJob(ctx context.Context, cfg config.ServiceConfig, issue domain.Issue
 		WorkstreamID: workstreamOf(issue),
 		Priority:     issue.Priority,
 		Issue:        worker.Issue{ID: issue.ID, Identifier: issue.Identifier, Title: issue.Title},
-		Requires: remoteRequires(rc, profile),
-		Flows:    maps.Clone(rc.Flows),
+		Requires:     remoteRequires(rc, profile),
+		Flows:        maps.Clone(rc.Flows),
 		Run: worker.Run{
 			Backend:        rc.Backend,
 			Image:          remoteImage(rc, profile),
