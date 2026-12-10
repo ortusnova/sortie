@@ -3,10 +3,8 @@ package orchestrator
 import (
 	"context"
 	"log/slog"
-	"maps"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/redact"
@@ -83,101 +81,24 @@ func (o *Orchestrator) publishQuestionEvent(ctx context.Context, t domain.EventT
 	})
 }
 
-// closeQuestionsOfLeftStories releases each story a question holds once
-// the tracker shows it out of the state the question took it in, and
-// closes a question that holds no story then. A story's state comes from
-// this tick's candidates, else one batched read; a hold that knows no
-// state takes the one observed. Must run on the event loop.
-func (o *Orchestrator) closeQuestionsOfLeftStories(ctx context.Context, candidates []domain.Issue) {
-	var questions []*PlatformFault
-	for _, f := range o.state.PlatformFaults {
-		if f.Class == PlatformFaultClassSupervisorQuestion && len(f.Holds) > 0 {
-			questions = append(questions, f)
-		}
+// reconcileQuestionHold evaluates one story hold on a supervisor question
+// against its observed tracker state. A story observed in a configured
+// terminal state releases immediately even when h.State has not yet been
+// initialized; otherwise an empty h.State backfills the observed
+// non-terminal state, and any later move out of h.State releases the
+// hold.
+func reconcileQuestionHold(h PlatformFaultHold, observed string, terminalStates []string) (next PlatformFaultHold, keep, backfilled bool) {
+	switch {
+	case observed == "":
+		return h, true, false
+	case isTerminalState(observed, terminalStates):
+		return h, false, false
+	case h.State == "":
+		h.State = observed
+		return h, true, true
+	case strings.EqualFold(observed, h.State):
+		return h, true, false
+	default:
+		return h, false, false
 	}
-	if len(questions) == 0 {
-		return
-	}
-	slices.SortFunc(questions, func(a, b *PlatformFault) int { return a.RecordedAt.Compare(b.RecordedAt) })
-
-	observed := make(map[string]string, len(candidates))
-	for _, issue := range candidates {
-		observed[issue.ID] = issue.State
-	}
-	var missing []string
-	for _, f := range questions {
-		for _, h := range f.Holds {
-			if _, ok := observed[h.IssueID]; !ok && !slices.Contains(missing, h.IssueID) {
-				missing = append(missing, h.IssueID)
-			}
-		}
-	}
-	if len(missing) > 0 && o.trackerAdapter != nil {
-		slices.Sort(missing)
-		states, err := o.trackerAdapter.FetchIssueStatesByIDs(ctx, missing)
-		if err != nil {
-			o.logger.Warn("question story state read failed, keeping the questions", slog.Any("error", err))
-		}
-		maps.Copy(observed, states)
-	}
-
-	now := time.Now().UTC()
-	changed := false
-	for _, f := range questions {
-		if o.observeQuestionStates(ctx, f, observed, now) {
-			changed = true
-		}
-	}
-	if changed {
-		o.notifyObservers()
-	}
-}
-
-// observeQuestionStates applies the observed tracker states to the
-// stories f holds, and reports whether f lost one.
-func (o *Orchestrator) observeQuestionStates(ctx context.Context, f *PlatformFault, observed map[string]string, now time.Time) bool {
-	log := o.logger.With(slog.String("platform_fault_id", f.ID), slog.String("question_kind", f.QuestionKind))
-	backfilled := false
-	var kept, left []PlatformFaultHold
-	for _, h := range f.Holds {
-		s := observed[h.IssueID]
-		switch {
-		case s == "":
-			kept = append(kept, h)
-		case h.State == "":
-			h.State, backfilled = s, true
-			kept = append(kept, h)
-		case strings.EqualFold(s, h.State):
-			kept = append(kept, h)
-		default:
-			left = append(left, h)
-		}
-	}
-	f.Holds = kept
-	if len(left) == 0 {
-		if backfilled {
-			savePlatformFault(ctx, o.store, f, time.Time{}, log)
-		}
-		return false
-	}
-	for _, h := range left {
-		if o.state.FaultHolds[h.IssueID] == f.ID {
-			delete(o.state.FaultHolds, h.IssueID)
-		}
-		log.Info("question story left the state that raised the question, releasing it",
-			slog.String("issue_identifier", h.Identifier),
-			slog.String("held_state", h.State),
-			slog.String("observed_state", observed[h.IssueID]),
-		)
-	}
-	if len(kept) > 0 {
-		savePlatformFault(ctx, o.store, f, time.Time{}, log)
-		return true
-	}
-	delete(o.state.PlatformFaults, f.ID)
-	f.Holds = left
-	savePlatformFault(ctx, o.store, f, now, log)
-	log.Info("question closed: every story it held left the state that raised it")
-	o.publishQuestionEvent(ctx, domain.EventQuestionClosed, f, left, domain.QuestionClosedStateChanged)
-	return true
 }
