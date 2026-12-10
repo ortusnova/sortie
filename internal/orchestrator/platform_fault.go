@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"maps"
 	"slices"
 	"time"
 
+	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/failcause"
 	"github.com/sortie-ai/sortie/internal/persistence"
 	"github.com/sortie-ai/sortie/internal/redact"
@@ -373,6 +375,147 @@ func applyFaultCheck(ctx context.Context, state *State, store platformFaultStore
 		slog.Int("released", len(f.Holds)),
 	)
 	return f, true
+}
+
+// reconcilePlatformFaultHolds reconciles every open platform fault that
+// holds at least one story against the tick's candidates plus one batched
+// tracker state read. Stories observed in a configured terminal state
+// (and, for supervisor questions, stories that left the state that raised
+// the question) are released from the fault's holds; when every held
+// story has been released, the fault is removed and persisted as resolved
+// so restarts do not resurrect it and scheduled checks stop. Zero-hold
+// faults (such as global health faults) are untouched, and a transient
+// tracker error retains every unobserved hold. Must run on the event
+// loop.
+func (o *Orchestrator) reconcilePlatformFaultHolds(ctx context.Context, candidates []domain.Issue, terminalStates []string) {
+	var faults []*PlatformFault
+	for _, f := range o.state.PlatformFaults {
+		if len(f.Holds) > 0 {
+			faults = append(faults, f)
+		}
+	}
+	if len(faults) == 0 {
+		return
+	}
+	slices.SortFunc(faults, func(a, b *PlatformFault) int {
+		if c := a.RecordedAt.Compare(b.RecordedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+
+	observed := make(map[string]string, len(candidates))
+	for _, issue := range candidates {
+		observed[issue.ID] = issue.State
+	}
+	var missing []string
+	seenMissing := make(map[string]struct{})
+	for _, f := range faults {
+		for _, h := range f.Holds {
+			if _, ok := observed[h.IssueID]; ok {
+				continue
+			}
+			if _, queued := seenMissing[h.IssueID]; queued {
+				continue
+			}
+			seenMissing[h.IssueID] = struct{}{}
+			missing = append(missing, h.IssueID)
+		}
+	}
+	if len(missing) > 0 && o.trackerAdapter != nil {
+		slices.Sort(missing)
+		states, err := o.trackerAdapter.FetchIssueStatesByIDs(ctx, missing)
+		if err != nil {
+			o.logger.Warn("platform fault hold state read failed, retaining unobserved holds", slog.Any("error", err))
+		} else {
+			maps.Copy(observed, states)
+		}
+	}
+
+	now := time.Now().UTC()
+	changed := false
+	for _, f := range faults {
+		if o.reconcileFaultHolds(ctx, f, observed, terminalStates, now) {
+			changed = true
+		}
+	}
+	if changed {
+		o.notifyObservers()
+	}
+}
+
+// reconcileFaultHolds applies the observed tracker states to the stories
+// f holds and reports whether any hold was released.
+func (o *Orchestrator) reconcileFaultHolds(ctx context.Context, f *PlatformFault, observed map[string]string, terminalStates []string, now time.Time) bool {
+	isQuestion := f.Class == PlatformFaultClassSupervisorQuestion
+	log := o.logger.With(slog.String("platform_fault_id", f.ID), slog.String("fault_class", f.Class))
+	if isQuestion {
+		log = log.With(slog.String("question_kind", f.QuestionKind))
+	}
+	backfilled := false
+	var kept, released []PlatformFaultHold
+	for _, h := range f.Holds {
+		s := observed[h.IssueID]
+		if isQuestion {
+			next, keep, filled := reconcileQuestionHold(h, s, terminalStates)
+			if filled {
+				backfilled = true
+			}
+			if keep {
+				kept = append(kept, next)
+			} else {
+				released = append(released, h)
+			}
+			continue
+		}
+		if s != "" && isTerminalState(s, terminalStates) {
+			released = append(released, h)
+		} else {
+			kept = append(kept, h)
+		}
+	}
+	f.Holds = kept
+	if len(released) == 0 {
+		if backfilled {
+			savePlatformFault(ctx, o.store, f, time.Time{}, log)
+		}
+		return false
+	}
+	for _, h := range released {
+		if o.state.FaultHolds[h.IssueID] == f.ID {
+			delete(o.state.FaultHolds, h.IssueID)
+		}
+		if isQuestion {
+			log.Info("question story left the state that raised the question, releasing it",
+				slog.String("issue_identifier", h.Identifier),
+				slog.String("held_state", h.State),
+				slog.String("observed_state", observed[h.IssueID]),
+			)
+		} else {
+			log.Info("platform fault story reached terminal state, releasing hold",
+				slog.String("issue_identifier", h.Identifier),
+				slog.String("observed_state", observed[h.IssueID]),
+			)
+		}
+	}
+	if len(kept) > 0 {
+		savePlatformFault(ctx, o.store, f, time.Time{}, log)
+		return true
+	}
+	delete(o.state.PlatformFaults, f.ID)
+	if f.Step == healthStep {
+		delete(o.health.holding, f.Signature)
+	}
+	savePlatformFault(ctx, o.store, f, now, log)
+	if isQuestion {
+		log.Info("question closed: every story it held left the state that raised it")
+		o.publishQuestionEvent(ctx, domain.EventQuestionClosed, f, released, domain.QuestionClosedStateChanged)
+	} else {
+		log.Info("platform fault resolved: every story it held reached a terminal state",
+			slog.Int("released", len(released)),
+		)
+	}
+	return true
 }
 
 // SnapshotPlatformFault is a value copy of an open platform fault for the
