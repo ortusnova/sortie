@@ -7,5 +7,7 @@ hosts:
     reason: go build, go test and the lint tools download the module dependencies and the pinned Go toolchain
   - host: sum.golang.org
     reason: the go command checks each downloaded module against the checksum database
+  - host: storage.googleapis.com
+    reason: proxy.golang.org redirects Go module zip downloads to storage.googleapis.com
   - host: registry.npmjs.org
     reason: make ui-build and make ui-check install the dashboard's npm dependencies
