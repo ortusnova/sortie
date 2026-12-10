@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -220,12 +221,10 @@ func decodeDeclaration(r *http.Request) (Declaration, []string, []string, error)
 }
 
 // decodePressure reads a check-in's optional live pressure and GPU
-// fields. A field that is present but malformed is dropped, not refused,
-// as the activity fields are, so an older worker that sends none is
-// unaffected. A body that does not say whether its gate is open sends an
-// open one, as every worker before these fields had; one that sends a
-// pressure reading or a deferral but no gate is deferring, since a
-// pressured host is open only when it says so.
+// fields. A field that is present but malformed is named in invalid so
+// the check-in is refused cleanly without altering prior worker state;
+// absent fields leave defaults (an open gate unless deferral_reason is
+// set) so legacy check-ins and worker-daemon check-ins both succeed.
 func decodePressure(raw map[string]json.RawMessage, d *Declaration, invalid *[]string) {
 	drop := func(key string) (json.RawMessage, bool) {
 		v, ok := raw[key]
@@ -245,31 +244,73 @@ func decodePressure(raw map[string]json.RawMessage, d *Declaration, invalid *[]s
 		}
 		return true
 	}
-	gateRead := read("pressure_gate_open", &d.PressureGateOpen)
-	var p Pressure
+	var gate bool
+	if read("pressure_gate_open", &gate) {
+		d.PressureGateOpen = &gate
+	}
 	if v, ok := drop("pressure"); ok {
-		if json.Unmarshal(v, &p) != nil || p.CPU < 0 || p.Mem < 0 || p.IO < 0 {
+		trimmed := bytes.TrimSpace(v)
+		switch {
+		case len(trimmed) > 0 && trimmed[0] == '"':
+			var lvl string
+			if json.Unmarshal(trimmed, &lvl) != nil {
+				*invalid = append(*invalid, "pressure")
+			} else if lvl = strings.ToLower(cleanText(lvl)); !isValidPressureLevel(lvl) {
+				*invalid = append(*invalid, "pressure")
+			} else {
+				d.PressureLevel = lvl
+			}
+		case len(trimmed) > 0 && trimmed[0] == '{':
+			var p Pressure
+			if json.Unmarshal(trimmed, &p) != nil || !isFiniteNonNegative(p.CPU) || !isFiniteNonNegative(p.Mem) || !isFiniteNonNegative(p.IO) {
+				*invalid = append(*invalid, "pressure")
+			} else {
+				d.Pressure = &p
+			}
+		default:
 			*invalid = append(*invalid, "pressure")
-		} else {
-			d.Pressure = &p
 		}
 	}
 	if read("deferral_reason", &d.DeferralReason) {
 		d.DeferralReason = cleanText(d.DeferralReason)
 	}
-	if read("gpu", &d.GPU) {
-		d.GPU = cleanText(d.GPU)
+	if v, ok := drop("gpu"); ok {
+		trimmed := bytes.TrimSpace(v)
+		switch {
+		case bytes.Equal(trimmed, []byte("true")):
+			d.GPU = "true"
+		case bytes.Equal(trimmed, []byte("false")):
+			d.GPU = ""
+		case len(trimmed) > 0 && trimmed[0] == '"':
+			var gpu string
+			if json.Unmarshal(trimmed, &gpu) != nil {
+				*invalid = append(*invalid, "gpu")
+			} else {
+				d.GPU = cleanText(gpu)
+			}
+		default:
+			*invalid = append(*invalid, "gpu")
+		}
 	}
-	if read("gpu_vram_gib", &d.GPUVRAMGiB) && d.GPUVRAMGiB < 0 {
+	if read("gpu_vram_gib", &d.GPUVRAMGiB) && !isFiniteNonNegative(d.GPUVRAMGiB) {
 		d.GPUVRAMGiB = 0
 		*invalid = append(*invalid, "gpu_vram_gib")
 	}
 	if read("gpu_arch", &d.GPUArch) {
 		d.GPUArch = cleanText(d.GPUArch)
 	}
-	if !gateRead {
-		d.PressureGateOpen = d.Pressure == nil && d.DeferralReason == ""
+}
+
+func isFiniteNonNegative(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
+}
+
+func isValidPressureLevel(lvl string) bool {
+	switch lvl {
+	case "", "ok", "none", "low", "moderate", "medium", "elevated", "warn", "high", "critical":
+		return true
 	}
+	return false
 }
 
 // decodeReport reads a report body: outcome and machine are required;
@@ -298,17 +339,23 @@ func decodeReport(r *http.Request) (Outcome, error) {
 		out.Reason = *body.Reason
 	}
 	if g := body.Allocated; g != nil {
-		for axis, v := range map[string]*float64{"allocated.cpu": g.CPU, "allocated.mem_gib": g.MemGiB, "allocated.disk_gib": g.DiskGiB} {
-			if v != nil && *v < 0 {
-				return Outcome{}, errors.New(axis + " must not be negative")
+		for _, item := range []struct {
+			axis string
+			v    *float64
+		}{{"allocated.cpu", g.CPU}, {"allocated.mem_gib", g.MemGiB}, {"allocated.disk_gib", g.DiskGiB}} {
+			if item.v != nil && !isFiniteNonNegative(*item.v) {
+				return Outcome{}, errors.New(item.axis + " must not be negative")
 			}
 		}
 		out.Allocated = &Grant{CPU: zeroIfNil(g.CPU), MemGiB: zeroIfNil(g.MemGiB), DiskGiB: zeroIfNil(g.DiskGiB)}
 	}
 	if p := body.Peak; p != nil {
-		for axis, v := range map[string]*float64{"peak.cpu_peak": p.CPUPeak, "peak.mem_peak_gib": p.MemPeakGiB, "peak.disk_peak_gib": p.DiskPeakGiB} {
-			if v != nil && *v < 0 {
-				return Outcome{}, errors.New(axis + " must not be negative")
+		for _, item := range []struct {
+			axis string
+			v    *float64
+		}{{"peak.cpu_peak", p.CPUPeak}, {"peak.mem_peak_gib", p.MemPeakGiB}, {"peak.disk_peak_gib", p.DiskPeakGiB}} {
+			if item.v != nil && !isFiniteNonNegative(*item.v) {
+				return Outcome{}, errors.New(item.axis + " must not be negative")
 			}
 		}
 		out.Peak = &Peak{CPUPeak: zeroIfNil(p.CPUPeak), MemPeakGiB: zeroIfNil(p.MemPeakGiB), DiskPeakGiB: zeroIfNil(p.DiskPeakGiB)}
@@ -320,7 +367,7 @@ func decodeReport(r *http.Request) (Outcome, error) {
 		out.YieldReason = cleanText(*body.YieldReason)
 	}
 	if body.ResumeSnapshotRef != nil {
-		out.ResumeSnapshotRef = cleanText(*body.ResumeSnapshotRef)
+		out.ResumeSnapshotRef = cleanBoundedText(*body.ResumeSnapshotRef, maxSnapshotRef)
 	}
 	return out, nil
 }

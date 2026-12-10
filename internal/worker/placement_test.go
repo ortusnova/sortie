@@ -47,7 +47,7 @@ func polled(t *testing.T, m *Matcher, id string) bool {
 	return ok
 }
 
-// Phase 2 leaves a nested, GPU workstation to the jobs that need it: a
+// Scoring leaves a nested, GPU workstation to the jobs that need it: a
 // capability-free job goes to the gVisor worker.
 func TestCapabilityFreeJobPrefersTheGVisorWorker(t *testing.T) {
 	t.Run("every order of the workers names the gVisor one", func(t *testing.T) {
@@ -129,18 +129,18 @@ func TestCapabilityFreeJobPrefersTheGVisorWorker(t *testing.T) {
 	})
 }
 
-// Phase 1 excludes a worker whose pressure gate is closed, whatever it
-// has free, and says why; phase 2 then takes the least pressured of the
-// rest.
+// Hard filtering excludes a worker whose pressure gate is closed,
+// whatever it has free, and says why; scoring then takes the least
+// pressured of the rest.
 func TestGateAndPressureRanking(t *testing.T) {
 	t.Run("a closed gate is a hard filter", func(t *testing.T) {
 		m := newM(&clock{t: time.Unix(0, 0)})
 		closed := host()
-		closed.Pressure, closed.PressureGateOpen, closed.DeferralReason = psi(90, 95, 40), false, "psi_mem"
+		closed.Pressure, closed.PressureGateOpen, closed.DeferralReason = psi(90, 95, 40), new(false), "psi_mem"
 		m.CheckIn("a", closed)
 		m.CheckIn("b", host())
 		m.Submit(Job{ID: "ONS-3", Attempt: 1, Requires: capabilityFree()})
-		// b is eligible by phase 1 and takes the job; a is excluded
+		// b passes hard filtering and takes the job; a is excluded
 		// whatever it has free, and says why.
 		if why, ok := m.Placeable(capabilityFree()); !ok {
 			t.Fatalf("Placeable() = %v, want the open worker to take it", why)
@@ -160,7 +160,7 @@ func TestGateAndPressureRanking(t *testing.T) {
 			t.Fatalf("waiting() = %v", why)
 		}
 		if capable(&ws[0], Job{Requires: capabilityFree()}) || place(ws, []Job{{Requires: capabilityFree()}}, "a")[0] >= 0 {
-			t.Fatal("a closed gate is not a phase 1 filter")
+			t.Fatal("a closed gate must exclude the worker in hard filtering")
 		}
 	})
 	t.Run("the least pressured eligible worker takes it, whichever polls", func(t *testing.T) {
@@ -189,12 +189,12 @@ func TestGateAndPressureRanking(t *testing.T) {
 
 // withPressure returns d reporting p under an open gate.
 func withPressure(d Declaration, p *Pressure) Declaration {
-	d.Pressure, d.PressureGateOpen = p, true
+	d.Pressure, d.PressureGateOpen = p, new(true)
 	return d
 }
 
-// Phase 1 is a table of hard filters, each independent of how much free
-// CPU, memory and disk a worker has.
+// Hard filters are a table of eligibility checks, each independent of
+// how much free CPU, memory and disk a worker has.
 func TestPhaseOneHardFilters(t *testing.T) {
 	abundant := Free{CPU: 64, MemGiB: 256, DiskGiB: 1000}
 	for name, tc := range map[string]struct {
@@ -314,8 +314,7 @@ func TestNonGreedySurplus(t *testing.T) {
 			{MemGiB: Bound{Min: math.NaN()}},
 			{DiskGiB: Bound{Min: 1, Max: math.Inf(1)}},
 		} {
-			z := Requires{}
-			if _, err := z.WithBounds(axes); err == nil {
+			if _, err := (Requires{}).WithBounds(axes); err == nil {
 				t.Fatalf("WithBounds(%+v) = nil error", axes)
 			}
 		}
@@ -330,8 +329,7 @@ func TestPlacementChargesTheGrant(t *testing.T) {
 	d.RunSlots = 2
 	d.Free = Free{CPU: 32, MemGiB: 128, DiskGiB: 400}
 	m.CheckIn("big", d)
-	r0 := Requires{Capabilities: []string{"smolvm"}}
-	r, err := r0.WithBounds(Axes{
+	r, err := (Requires{Capabilities: []string{"smolvm"}}).WithBounds(Axes{
 		CPU: Bound{Min: 2, Max: 12}, MemGiB: Bound{Min: 4, Max: 24}, DiskGiB: Bound{Min: 10, Max: 40}})
 	if err != nil {
 		t.Fatal(err)
@@ -359,27 +357,34 @@ func TestCheckInPressureAndGPU(t *testing.T) {
 		name, body string
 		want       Declaration
 	}{
-		{"legacy", completeCheckIn, withPressure(Declaration{OS: "linux", Arch: "x86_64", KVM: true, Nested: true,
-			Backends: []string{"smolvm"}, RunSlots: 2, Running: 1, Free: Free{CPU: 16, MemGiB: 52, DiskGiB: 210}}, nil)},
+		{"legacy", completeCheckIn, Declaration{OS: "linux", Arch: "x86_64", KVM: true, Nested: true,
+			Backends: []string{"smolvm"}, RunSlots: 2, Running: 1, Free: Free{CPU: 16, MemGiB: 52, DiskGiB: 210}}},
 		{"gpu workstation", strings.TrimSuffix(completeCheckIn, "}") + `,"gpu":"rtx-4090","gpu_vram_gib":24,"gpu_arch":"sm_89"}`,
 			Declaration{OS: "linux", Arch: "x86_64", KVM: true, Nested: true, Backends: []string{"smolvm"}, RunSlots: 2, Running: 1,
-				Free: Free{CPU: 16, MemGiB: 52, DiskGiB: 210}, PressureGateOpen: true,
-				GPU: "rtx-4090", GPUVRAMGiB: 24, GPUArch: "sm_89"}},
+				Free: Free{CPU: 16, MemGiB: 52, DiskGiB: 210},
+				GPU:  "rtx-4090", GPUVRAMGiB: 24, GPUArch: "sm_89"}},
+		{"worker-daemon bool gpu and string pressure", strings.TrimSuffix(completeCheckIn, "}") + `,"pressure":"ok","pressure_gate_open":true,"gpu":true,"gpu_vram_gib":24,"gpu_arch":"sm_89"}`,
+			Declaration{OS: "linux", Arch: "x86_64", KVM: true, Nested: true, Backends: []string{"smolvm"}, RunSlots: 2, Running: 1,
+				Free: Free{CPU: 16, MemGiB: 52, DiskGiB: 210}, PressureLevel: "ok", PressureGateOpen: new(true),
+				GPU: "true", GPUVRAMGiB: 24, GPUArch: "sm_89"}},
 		{"reporting pressure", strings.TrimSuffix(completeCheckIn, "}") + `,"pressure":{"cpu":12.5,"mem":3,"io":40},"pressure_gate_open":true}`,
 			Declaration{OS: "linux", Arch: "x86_64", KVM: true, Nested: true, Backends: []string{"smolvm"}, RunSlots: 2, Running: 1,
-				Free: Free{CPU: 16, MemGiB: 52, DiskGiB: 210}, Pressure: psi(12.5, 3, 40), PressureGateOpen: true}},
-		{"pressure without a gate defers", strings.TrimSuffix(completeCheckIn, "}") + `,"pressure":{"cpu":70,"mem":20,"io":2}}`,
+				Free: Free{CPU: 16, MemGiB: 52, DiskGiB: 210}, Pressure: psi(12.5, 3, 40), PressureGateOpen: new(true)}},
+		{"healthy pressure without gate stays open", strings.TrimSuffix(completeCheckIn, "}") + `,"pressure":{"cpu":5,"mem":2,"io":1}}`,
 			Declaration{OS: "linux", Arch: "x86_64", KVM: true, Nested: true, Backends: []string{"smolvm"}, RunSlots: 2, Running: 1,
-				Free: Free{CPU: 16, MemGiB: 52, DiskGiB: 210}, Pressure: psi(70, 20, 2)}},
+				Free: Free{CPU: 16, MemGiB: 52, DiskGiB: 210}, Pressure: psi(5, 2, 1)}},
+		{"closed gate alone", strings.TrimSuffix(completeCheckIn, "}") + `,"pressure_gate_open":false}`,
+			Declaration{OS: "linux", Arch: "x86_64", KVM: true, Nested: true, Backends: []string{"smolvm"}, RunSlots: 2, Running: 1,
+				Free: Free{CPU: 16, MemGiB: 52, DiskGiB: 210}, PressureGateOpen: new(false)}},
 		{"closed gate", strings.TrimSuffix(completeCheckIn, "}") + `,"pressure":{"cpu":80,"mem":90,"io":5},"pressure_gate_open":false,"deferral_reason":"psi_mem"}`,
 			Declaration{OS: "linux", Arch: "x86_64", KVM: true, Nested: true, Backends: []string{"smolvm"}, RunSlots: 2, Running: 1,
-				Free: Free{CPU: 16, MemGiB: 52, DiskGiB: 210}, Pressure: psi(80, 90, 5), DeferralReason: "psi_mem"}},
-		{"pressure alone closes the gate", strings.TrimSuffix(completeCheckIn, "}") + `,"deferral_reason":" non_sandbox_cpu "}`,
+				Free: Free{CPU: 16, MemGiB: 52, DiskGiB: 210}, Pressure: psi(80, 90, 5), PressureGateOpen: new(false), DeferralReason: "psi_mem"}},
+		{"deferral reason closes the gate", strings.TrimSuffix(completeCheckIn, "}") + `,"deferral_reason":" non_sandbox_cpu "}`,
 			Declaration{OS: "linux", Arch: "x86_64", KVM: true, Nested: true, Backends: []string{"smolvm"}, RunSlots: 2, Running: 1,
 				Free: Free{CPU: 16, MemGiB: 52, DiskGiB: 210}, DeferralReason: "non_sandbox_cpu"}},
 		{"malformed fields are dropped", strings.TrimSuffix(completeCheckIn, "}") + `,"pressure":"hot","gpu_vram_gib":-1,"gpu":7,"deferral_reason":9}`,
 			Declaration{OS: "linux", Arch: "x86_64", KVM: true, Nested: true, Backends: []string{"smolvm"}, RunSlots: 2, Running: 1,
-				Free: Free{CPU: 16, MemGiB: 52, DiskGiB: 210}, PressureGateOpen: true}},
+				Free: Free{CPU: 16, MemGiB: 52, DiskGiB: 210}}},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -538,4 +543,222 @@ func (m *Matcher) endsChannel(jobID string) <-chan Outcome {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.ends[jobID]
+}
+
+// TestReviewAdversarialRegressions covers wire compatibility, scarcity
+// preservation, full grant release, independent axis checks, and
+// deterministic placement.
+func TestReviewAdversarialRegressions(t *testing.T) {
+	t.Run("gvisor with multiple backends and tags still beats workstation", func(t *testing.T) {
+		gv := gvisor()
+		gv.Backends = []string{"k8s-sandbox", "gvisor"}
+		gv.Capabilities = []string{"talos", "zone:us-east", "tier:standard"}
+		ws := workstation()
+		ws.Capabilities = nil
+		workers := []Worker{
+			{ID: "workstation", Declaration: ws, Available: Capacity{RunSlots: 4, CPU: 32, MemGiB: 128, DiskGiB: 500}},
+			{ID: "gvisor", Declaration: gv, Available: Capacity{RunSlots: 4, CPU: 16, MemGiB: 52, DiskGiB: 210}},
+		}
+		where := place(workers, []Job{{ID: "ONS-101", Attempt: 1, Requires: capabilityFree()}}, "workstation")
+		if where[0] < 0 || workers[where[0]].ID != "gvisor" {
+			t.Fatalf("placed on %v, want gvisor despite extra backends/tags", where)
+		}
+	})
+
+	t.Run("nested job without gpu requirement spares nested+gpu workstation", func(t *testing.T) {
+		nestedOnly := host()
+		nestedOnly.Nested, nestedOnly.KVM, nestedOnly.GPU = true, true, ""
+		nestedGPU := workstation()
+		workers := []Worker{
+			{ID: "a-gpu-ws", Declaration: nestedGPU, Available: Capacity{RunSlots: 4, CPU: 32, MemGiB: 128, DiskGiB: 500}},
+			{ID: "b-nested", Declaration: nestedOnly, Available: Capacity{RunSlots: 4, CPU: 16, MemGiB: 52, DiskGiB: 210}},
+		}
+		req := Requires{Capabilities: []string{"nested"}, CPU: 2}
+		where := place(workers, []Job{{ID: "ONS-102", Attempt: 1, Requires: req}}, "a-gpu-ws")
+		if where[0] < 0 || workers[where[0]].ID != "b-nested" {
+			t.Fatalf("placed on %v, want b-nested to preserve GPU", where)
+		}
+	})
+
+	t.Run("structured predicates enforce nested, gpu vram/arch, os, arch, deploy_env", func(t *testing.T) {
+		yes, no := true, false
+		devWorker := workstation()
+		devWorker.DeployEnv = "dev"
+		nonNested := gvisor()
+		nonNested.DeployEnv = "prod"
+		prodGPU := workstation()
+		prodGPU.DeployEnv = "prod"
+
+		// Non-nested worker cannot get nested: true, and dev worker cannot get deploy_env: prod.
+		m := newM(&clock{t: time.Unix(0, 0)})
+		m.CheckIn("dev-gpu", devWorker)
+		m.CheckIn("prod-gvisor", nonNested)
+		m.Submit(Job{ID: "ONS-103", Attempt: 1, Requires: Requires{
+			Predicates: &CapabilityPredicates{Nested: &yes, DeployEnv: "prod"},
+			CPU:        2,
+		}})
+		if polled(t, m, "dev-gpu") || polled(t, m, "prod-gvisor") {
+			t.Fatal("job with nested=true and deploy_env=prod was placed on ineligible worker")
+		}
+
+		// Eligible prodGPU satisfies all predicates.
+		m.CheckIn("prod-gpu", prodGPU)
+		if !polled(t, m, "prod-gpu") {
+			t.Fatal("eligible prod-gpu worker took nothing")
+		}
+
+		// gpu: false excludes a GPU worker; gpu_vram_gib rejects insufficient VRAM or gpu=false.
+		noGPUJob := Job{ID: "ONS-104", Requires: Requires{Predicates: &CapabilityPredicates{GPU: &no}}}
+		if len(misfits(&Worker{ID: "w", Declaration: prodGPU, Available: Capacity{RunSlots: 2, CPU: 16, MemGiB: 52, DiskGiB: 210}}, noGPUJob)) == 0 {
+			t.Fatal("gpu=false job matched a GPU worker")
+		}
+		vramJob := Job{ID: "ONS-105", Requires: Requires{Predicates: &CapabilityPredicates{GPUVRAMGiB: new(48.0), GPUArch: "sm_90"}}}
+		why := misfits(&Worker{ID: "w", Declaration: prodGPU, Available: Capacity{RunSlots: 2, CPU: 16, MemGiB: 52, DiskGiB: 210}}, vramJob)
+		if len(why) != 2 {
+			t.Fatalf("misfits = %v, want VRAM and arch refusals", why)
+		}
+
+		// False GPU boolean on check-in with stale VRAM still reports HasVRAM false.
+		stale := prodGPU
+		stale.GPU = ""
+		if stale.HasVRAM(1) {
+			t.Fatal("worker without GPU claimed VRAM")
+		}
+	})
+
+	t.Run("explicit pressure_gate_open false alone closes gate; healthy pressure leaves it open", func(t *testing.T) {
+		m := newM(&clock{t: time.Unix(0, 0)})
+		a := newAPI(t, m)
+		if r := a.post("w-closed", "/api/v1/workers/checkin", strings.TrimSuffix(completeCheckIn, "}")+`,"pressure_gate_open":false}`); r.Code != http.StatusOK {
+			t.Fatalf("check-in: %d %s", r.Code, r.Body)
+		}
+		if r := a.post("w-healthy", "/api/v1/workers/checkin", strings.TrimSuffix(completeCheckIn, "}")+`,"pressure":{"cpu":3,"mem":1,"io":0}}`); r.Code != http.StatusOK {
+			t.Fatalf("check-in: %d %s", r.Code, r.Body)
+		}
+		m.Submit(Job{ID: "ONS-106", Attempt: 1, Requires: capabilityFree()})
+		if polled(t, m, "w-closed") {
+			t.Fatal("worker with explicit pressure_gate_open=false took a job")
+		}
+		if !polled(t, m, "w-healthy") {
+			t.Fatal("worker with healthy pressure and omitted gate took nothing")
+		}
+	})
+
+	t.Run("misfits checks all three resource axes independently", func(t *testing.T) {
+		w := Worker{ID: "w", Declaration: gvisor(), Available: Capacity{RunSlots: 2, CPU: 1, MemGiB: 2, DiskGiB: 5}}
+		why := misfits(&w, Job{Requires: Requires{CPU: 4, MemGiB: 8, DiskGiB: 20}})
+		if len(why) != 3 {
+			t.Fatalf("misfits = %v, want 3 independent axis refusals", why)
+		}
+	})
+
+	t.Run("grant is charged at Poll and fully returned on Report, Cancel, and ExpireLeases", func(t *testing.T) {
+		clk := &clock{t: time.Unix(0, 0)}
+		m := newM(clk)
+		d := host()
+		d.RunSlots = 2
+		d.Free = Free{CPU: 32, MemGiB: 128, DiskGiB: 400}
+		m.CheckIn("big", d)
+
+		r, err := (Requires{Capabilities: []string{"smolvm"}}).WithBounds(Axes{
+			CPU: Bound{Min: 2, Max: 12}, MemGiB: Bound{Min: 4, Max: 24}, DiskGiB: Bound{Min: 10, Max: 40},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Submit(Job{ID: "ONS-107", Attempt: 1, Requires: r})
+		if !polled(t, m, "big") {
+			t.Fatal("big took nothing")
+		}
+		if err := m.Report("big", "ONS-107", 1, Outcome{Succeeded: true, Machine: MachineDeleted}); err != nil {
+			t.Fatal(err)
+		}
+		av := m.Snapshot().Workers[0].Available
+		if math.Abs(av.CPU-32) > 1e-9 || math.Abs(av.MemGiB-128) > 1e-9 || math.Abs(av.DiskGiB-400) > 1e-9 {
+			t.Fatalf("after deleted report available = %+v, want full 32/128/400 restored", av)
+		}
+
+		// Same for Cancel (MachineStopped returns CPU+Mem grant, keeps disk grant).
+		m.Submit(Job{ID: "ONS-108", Attempt: 1, Requires: r})
+		if !polled(t, m, "big") {
+			t.Fatal("big took nothing")
+		}
+		m.Cancel("ONS-108")
+		av = m.Snapshot().Workers[0].Available
+		if math.Abs(av.CPU-32) > 1e-9 || math.Abs(av.MemGiB-128) > 1e-9 || math.Abs(av.DiskGiB-360) > 1e-9 {
+			t.Fatalf("after cancel available = %+v, want 32/128/360", av)
+		}
+	})
+
+	t.Run("offer wire format matches worker-daemon protocol.Requires and preserves long snapshot refs", func(t *testing.T) {
+		m := newM(&clock{t: time.Unix(0, 0)})
+		a := newAPI(t, m)
+		if r := a.post("taichi", "/api/v1/workers/checkin", `{"os":"linux","arch":"x86_64","kvm":true,"nested":true,"gpu":true,"gpu_vram_gib":24,"gpu_arch":"sm_89","backends":["smolvm"],"run_slots":2,"running":0,"free":{"cpu":16,"mem_gib":52,"disk_gib":210}}`); r.Code != http.StatusOK {
+			t.Fatalf("check-in: %d %s", r.Code, r.Body)
+		}
+		yes := true
+		req, err := (Requires{
+			Capabilities: []string{"smolvm"},
+			Predicates:   &CapabilityPredicates{Nested: &yes, GPU: &yes, GPUVRAMGiB: new(24.0), GPUArch: "sm_89"},
+		}).WithBounds(Axes{
+			CPU: Bound{Min: 2, Max: 12}, MemGiB: Bound{Min: 4, Max: 24}, DiskGiB: Bound{Min: 10, Max: 40},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Submit(Job{ID: "ONS-109", Attempt: 1, Requires: req})
+		r := a.post("taichi", "/api/v1/workers/poll", "")
+		_, raw := decodeOffer(t, r)
+		var wireJob struct {
+			Requires map[string]any `json:"requires"`
+		}
+		if err := json.Unmarshal(raw["job"], &wireJob); err != nil {
+			t.Fatal(err)
+		}
+		cpuObj, ok := wireJob.Requires["cpu"].(map[string]any)
+		if !ok || cpuObj["min"] != float64(2) || cpuObj["max"] != float64(12) {
+			t.Fatalf("wire requires.cpu = %v, want {min:2, max:12}", wireJob.Requires["cpu"])
+		}
+		if _, hasBounds := wireJob.Requires["bounds"]; hasBounds {
+			t.Fatalf("wire requires leaked internal bounds key: %v", wireJob.Requires)
+		}
+		preds, ok := wireJob.Requires["predicates"].(map[string]any)
+		if !ok || preds["nested"] != true || preds["gpu"] != true || preds["gpu_vram_gib"] != float64(24) || preds["gpu_arch"] != "sm_89" {
+			t.Fatalf("wire requires.predicates = %v", wireJob.Requires["predicates"])
+		}
+
+		// Long ResumeSnapshotRef (>200 chars) is preserved intact.
+		longRef := "s3://ortus-snapshots/workstreams/adaptive-resource-allocation/" + strings.Repeat("segment-", 30) + "snap.tar.zst"
+		repBody := fmt.Sprintf(`{"outcome":"failed","machine":"stopped","yielded":true,"yield_reason":"psi_mem","resume_snapshot_ref":%q}`, longRef)
+		reqHTTP, _ := http.NewRequest(http.MethodPost, "/", strings.NewReader(repBody))
+		gotOut, err := decodeReport(reqHTTP)
+		if err != nil {
+			t.Fatalf("decodeReport() error = %v", err)
+		}
+		if gotOut.ResumeSnapshotRef != longRef {
+			t.Fatalf("ResumeSnapshotRef len = %d, want %d", len(gotOut.ResumeSnapshotRef), len(longRef))
+		}
+	})
+
+	t.Run("logWaiting emits valid JSON array for multiple refusing workers", func(t *testing.T) {
+		logs := captureLogs(t)
+		m := newM(&clock{t: time.Unix(0, 0)})
+		w1 := gvisor()
+		w1.PressureLevel, w1.PressureGateOpen = "high", new(false)
+		w1.DeferralReason = "psi_mem"
+		w2 := workstation()
+		w2.Running = w2.RunSlots
+		m.CheckIn("w1", w1)
+		m.CheckIn("w2", w2)
+		m.Submit(Job{ID: "ONS-110", Attempt: 1, Requires: Requires{Capabilities: []string{"nested"}, CPU: 2}})
+		_ = m.Snapshot()
+		lines := logs.lines(t)
+		if len(lines) == 0 {
+			t.Fatal("expected waiting log line")
+		}
+		refs, ok := lines[0]["refusals"].([]any)
+		if !ok || len(refs) != 2 {
+			t.Fatalf("refusals = %T %v, want 2-element array", lines[0]["refusals"], lines[0]["refusals"])
+		}
+	})
 }

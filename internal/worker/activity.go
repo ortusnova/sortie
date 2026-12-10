@@ -24,6 +24,8 @@ const (
 	MaxCapabilities = 64
 	// maxBeatBytes bounds the heartbeat body read.
 	maxBeatBytes = 16 << 10
+	// maxSnapshotRef bounds a yield's resume snapshot reference.
+	maxSnapshotRef = 4096
 )
 
 // Unmanaged is a machine on a worker's host that no Sortie started.
@@ -109,14 +111,18 @@ func isNull(v json.RawMessage) bool { return bytes.Equal(bytes.TrimSpace(v), []b
 
 // cleanText keeps a reported string printable and short.
 func cleanText(s string) string {
+	return cleanBoundedText(s, MaxStep)
+}
+
+func cleanBoundedText(s string, limit int) string {
 	s = strings.TrimSpace(strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '
 		}
 		return r
 	}, s))
-	if r := []rune(s); len(r) > MaxStep {
-		s = string(r[:MaxStep])
+	if r := []rune(s); len(r) > limit {
+		s = string(r[:limit])
 	}
 	return s
 }

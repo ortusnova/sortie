@@ -230,7 +230,7 @@ func TestACompleteCheckIn(t *testing.T) {
 		t.Fatal(r.Code, r.Body)
 	}
 	want := Declaration{OS: "linux", Arch: "x86_64", KVM: true, Nested: true, Backends: []string{"smolvm"},
-		RunSlots: 2, Running: 1, Free: Free{CPU: 16, MemGiB: 52, DiskGiB: 210}, PressureGateOpen: true}
+		RunSlots: 2, Running: 1, Free: Free{CPU: 16, MemGiB: 52, DiskGiB: 210}}
 	w := m.Snapshot().Workers[0]
 	if w.ID != "taichi" || !reflect.DeepEqual(w.Declaration, want) || !w.LastCheckIn.Equal(c.now()) {
 		t.Fatalf("%+v", w)
@@ -294,7 +294,7 @@ func TestAnOffer(t *testing.T) {
 	offer, raw := decodeOffer(t, a.post("taichi", "/api/v1/workers/poll", ""))
 	if offer.Job.ID != "ONS-7" || offer.Job.Attempt != 1 || *offer.Job.Priority != 2 ||
 		offer.Job.Issue != (Issue{ID: "i-ONS-7", Identifier: "ONS-7", Title: "story ONS-7"}) ||
-		!reflect.DeepEqual(offer.Job.Requires.Capabilities, j.Requires.Capabilities) || offer.Job.Requires.Axes() != j.Requires.Axes() || !offer.Lease.Expires.Equal(c.now().Add(time.Minute)) ||
+		!reflect.DeepEqual(offer.Job.Requires, j.Requires) || !offer.Lease.Expires.Equal(c.now().Add(time.Minute)) ||
 		!reflect.DeepEqual(offer.Run, j.Run) {
 		t.Fatalf("%+v", offer)
 	}

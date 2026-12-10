@@ -85,15 +85,19 @@ type Declaration struct {
 	// Pressure is the worker's live host pressure, as a Pressure Sharing
 	// Index reading in percent; nil when the worker does not report one.
 	Pressure *Pressure `json:"pressure,omitempty"`
+	// PressureLevel is the worker's qualitative pressure level (such as
+	// "ok", "high", or "critical") when sent as a string.
+	PressureLevel string `json:"pressure_level,omitempty"`
 	// PressureGateOpen reports whether the worker admits new work under
-	// its pressure policy. It is true unless the worker says otherwise,
-	// so a worker that sends no pressure fields keeps taking jobs.
-	PressureGateOpen bool `json:"pressure_gate_open"`
+	// its pressure policy. Nil defaults to open unless DeferralReason is
+	// non-empty, so a worker that sends no gate keeps taking jobs while
+	// an explicit false is always honored.
+	PressureGateOpen *bool `json:"pressure_gate_open,omitempty"`
 	// DeferralReason is why a worker with a closed gate defers work, such
 	// as "psi_mem"; empty when it names none.
 	DeferralReason string `json:"deferral_reason,omitempty"`
-	// GPU is the GPU a worker offers a job, such as "rtx-4090"; empty
-	// when it offers none.
+	// GPU is the GPU a worker offers a job, such as "rtx-4090" or "true";
+	// empty when it offers none.
 	GPU string `json:"gpu,omitempty"`
 	// GPUVRAMGiB is the GPU's memory; zero when the worker offers no GPU
 	// or does not say.
@@ -119,6 +123,18 @@ type Pressure struct {
 // it.
 func (p Pressure) Score() float64 { return p.CPU + p.Mem + p.IO }
 
+// HasVRAM reports whether the worker declares a GPU with at least n GiB
+// of VRAM.
+func (d Declaration) HasVRAM(n float64) bool {
+	return d.GPU != "" && d.GPUVRAMGiB > 0 && d.GPUVRAMGiB >= n
+}
+
+// Satisfies reports whether d satisfies every capability and structured
+// predicate required by r.
+func (d Declaration) Satisfies(r Requires) bool {
+	return len(lacksRequires(d, r)) == 0
+}
+
 // has reports whether the declaration includes capability c: its OS,
 // its architecture, "kvm", "nested", "gpu", one of its backends, or one
 // of its declared capabilities.
@@ -135,109 +151,133 @@ func (d Declaration) has(c string) bool {
 }
 
 // satisfies reports whether the declaration meets capability predicate
-// c, and nothing for does not. Besides what [Declaration.has] admits, the
-// GPU predicates read the declared GPU: "gpu_vram_gib:<n>" wants at least
-// n GiB of VRAM, and "gpu_arch:<a>" wants that architecture. Both imply a
-// GPU. A predicate's value is its text after the first colon.
+// c. Besides what [Declaration.has] admits, structured key:value strings
+// match GPU, OS, arch, nested, and deploy_env predicates.
 func (d Declaration) satisfies(c string) bool {
 	kind, value, ok := strings.Cut(c, ":")
 	if !ok {
 		return d.has(c)
 	}
+	val := strings.TrimSpace(value)
 	switch kind {
 	case "gpu_vram_gib":
-		n, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
-		return d.GPU != "" && err == nil && d.GPUVRAMGiB >= n
+		n, err := strconv.ParseFloat(val, 64)
+		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < 0 {
+			return false
+		}
+		if n == 0 {
+			return d.GPU != ""
+		}
+		return d.HasVRAM(n)
 	case "gpu_arch":
-		return d.GPU != "" && d.GPUArch == strings.TrimSpace(value)
+		return d.GPU != "" && val != "" && d.GPUArch == val
+	case "gpu_model":
+		return d.GPU != "" && val != "" && d.GPU == val
+	case "os":
+		return val != "" && d.OS == val
+	case "arch":
+		return val != "" && d.Arch == val
+	case "deploy_env":
+		return val != "" && d.DeployEnv == val
+	case "nested":
+		if b, err := strconv.ParseBool(val); err == nil {
+			return d.Nested == b
+		}
+	case "gpu":
+		if b, err := strconv.ParseBool(val); err == nil {
+			return (d.GPU != "") == b
+		}
+		return val != "" && d.GPU == val
 	}
 	return d.has(c)
 }
 
-// open reports whether the declaration's pressure gate is open. A worker
-// that sends no pressure fields has one, and a worker whose check-in left
-// it unset is open: only an explicit false, or a pressure reading or
-// deferral without one, closes it.
+// open reports whether the declaration's pressure gate is open. When
+// PressureGateOpen is explicitly set it is authoritative; when omitted,
+// the gate defaults open unless DeferralReason indicates a deferral.
 func (d Declaration) open() bool {
-	return d.PressureGateOpen || (d.Pressure == nil && d.DeferralReason == "")
+	if d.PressureGateOpen != nil {
+		return *d.PressureGateOpen
+	}
+	return d.DeferralReason == ""
 }
 
 // pressureScore is what a placement ranks the declaration by: its live
-// pressure, or none for a worker that reports none.
+// numeric PSI score, else a qualitative pressure level fallback, or zero
+// when neither is reported. Non-finite readings sort last.
 func (d Declaration) pressureScore() float64 {
-	if d.Pressure == nil {
+	if d.Pressure != nil {
+		s := d.Pressure.Score()
+		if math.IsNaN(s) || math.IsInf(s, 0) {
+			return math.MaxFloat64
+		}
+		return s
+	}
+	switch strings.ToLower(d.PressureLevel) {
+	case "", "ok", "none", "low":
 		return 0
+	case "elevated", "medium", "moderate", "warn":
+		return 25
+	case "high":
+		return 50
+	case "critical":
+		return 100
+	default:
+		return 25
 	}
-	return d.Pressure.Score()
 }
 
-// scarcity is what a declaration offers that a placement preserves for
-// the jobs that need it: nested virtualization, a GPU, or KVM.
-type scarcity int
-
-// What a declaration may offer, scarcest first.
-const (
-	scarceNone scarcity = iota
-	scarceKVM
-	scarceGPU
-	scarceNested
-)
-
-// scarceItem returns the scarcest capability d offers.
-func (d Declaration) scarceItem() scarcity {
-	switch {
-	case d.Nested:
-		return scarceNested
-	case d.GPU != "":
-		return scarceGPU
-	case d.KVM:
-		return scarceKVM
+// unusedScarcity returns a weighted penalty for scarce capabilities
+// (nested virtualization, GPU, KVM) that the worker offers and the job
+// does not require, preserving scarce workstations for jobs that need
+// them.
+func (d Declaration) unusedScarcity(r Requires) int {
+	p := 0
+	if d.Nested && !r.needsNested() {
+		p += 4
 	}
-	return scarceNone
+	if d.GPU != "" && !r.needsGPU() {
+		p += 2
+	}
+	if d.KVM && !r.needsKVM() {
+		p++
+	}
+	return p
 }
 
-// spare counts the capabilities the declaration includes that r does
-// not need.
+// spare counts the distinct capabilities the declaration includes that r
+// does not require.
 func (d Declaration) spare(r Requires) int {
-	caps := append(append([]string{d.OS, d.Arch}, d.Backends...), d.Capabilities...)
+	seen := make(map[string]struct{}, len(d.Backends)+len(d.Capabilities)+5)
+	add := func(c string) {
+		if c != "" {
+			seen[c] = struct{}{}
+		}
+	}
+	add(d.OS)
+	add(d.Arch)
+	for _, b := range d.Backends {
+		add(b)
+	}
+	for _, c := range d.Capabilities {
+		add(c)
+	}
 	if d.KVM {
-		caps = append(caps, "kvm")
+		add("kvm")
 	}
 	if d.Nested {
-		caps = append(caps, "nested")
+		add("nested")
 	}
 	if d.GPU != "" {
-		caps = append(caps, "gpu", "gpu_vram_gib", "gpu_arch")
+		add("gpu")
 	}
 	n := 0
-	for _, c := range caps {
-		if !r.wants(c) {
+	for c := range seen {
+		if !r.requiresCapability(c) {
 			n++
 		}
 	}
 	return n
-}
-
-// familyOf returns the predicate family of a capability: its name before
-// the first colon, or the whole of a name without one.
-func familyOf(c string) string {
-	kind, _, _ := strings.Cut(c, ":")
-	return kind
-}
-
-// wants reports whether r requires capability c, or a predicate of its
-// family, where a family is the name before a colon: a job that wants
-// "gpu_vram_gib:24" wants a worker's "gpu_vram_gib", and one that wants
-// "gpu" wants a worker's "gpu".
-func (r Requires) wants(c string) bool {
-	if slices.Contains(r.Capabilities, c) {
-		return true
-	}
-	family := familyOf(c)
-	if family != c {
-		return false
-	}
-	return slices.ContainsFunc(r.Capabilities, func(k string) bool { return familyOf(k) == family })
 }
 
 // Capacity is what the matcher counts a worker as having free now: the
@@ -316,7 +356,7 @@ func (m *Matcher) runTelemetry(w *Worker) []RunTelemetry {
 		if j, ok := m.leased[id]; ok {
 			rt.Attempt, rt.Requested = j.Attempt, j.Requires.bounds()
 		}
-		if h, ok := m.handoff[id]; ok {
+		if h, ok := m.handoff[id]; ok && h.Attempt == rt.Attempt {
 			rt.Peak = h.Peak
 		}
 		out = append(out, rt)
@@ -329,14 +369,104 @@ func (m *Matcher) runTelemetry(w *Worker) []RunTelemetry {
 // check-in before a worker counts as gone.
 const GoneHeartbeats = 3
 
-// Requires is what a job needs of a worker: every capability listed, and
-// on each of three independent resource axes at least its minimum free,
-// besides a run slot. CPUs, memory and disk are each a bound between a
-// minimum and a maximum, where a flat scalar has min == max; a
-// requirement that sets only the flat fields has that bound on each
-// axis. Capability predicates never tighten or loosen a bound.
+// CapabilityPredicates are structured hard capability predicates on a
+// worker. They remain strictly orthogonal to resource bounds and never
+// alter CPU, memory, or disk sizes.
+type CapabilityPredicates struct {
+	Nested     *bool    `json:"nested,omitempty"`
+	GPU        *bool    `json:"gpu,omitempty"`
+	GPUModel   string   `json:"gpu_model,omitempty"`
+	GPUVRAMGiB *float64 `json:"gpu_vram_gib,omitempty"`
+	GPUArch    string   `json:"gpu_arch,omitempty"`
+	OS         string   `json:"os,omitempty"`
+	Arch       string   `json:"arch,omitempty"`
+	DeployEnv  string   `json:"deploy_env,omitempty"`
+}
+
+// Empty reports whether no structured predicate is set.
+func (p CapabilityPredicates) Empty() bool {
+	return p.Nested == nil && p.GPU == nil && p.GPUModel == "" && p.GPUVRAMGiB == nil &&
+		p.GPUArch == "" && p.OS == "" && p.Arch == "" && p.DeployEnv == ""
+}
+
+// Clone returns a deep copy of p, or nil when p is nil.
+func (p *CapabilityPredicates) Clone() *CapabilityPredicates {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if p.Nested != nil {
+		cp.Nested = new(*p.Nested)
+	}
+	if p.GPU != nil {
+		cp.GPU = new(*p.GPU)
+	}
+	if p.GPUVRAMGiB != nil {
+		cp.GPUVRAMGiB = new(*p.GPUVRAMGiB)
+	}
+	return &cp
+}
+
+// CapabilityLabels returns the human-readable list of capabilities and
+// structured predicates required by r.
+func (r Requires) CapabilityLabels() []string {
+	out := slices.Clone(r.Capabilities)
+	add := func(label string) {
+		if label != "" && !slices.Contains(out, label) {
+			out = append(out, label)
+		}
+	}
+	if r.Predicates == nil {
+		return out
+	}
+	p := r.Predicates
+	if p.Nested != nil {
+		if *p.Nested {
+			add("nested")
+		} else {
+			add("non-nested")
+		}
+	}
+	if p.GPU != nil {
+		if *p.GPU {
+			add("gpu")
+		} else {
+			add("no gpu")
+		}
+	}
+	if p.GPUModel != "" {
+		add("gpu_model=" + p.GPUModel)
+	}
+	if p.GPUVRAMGiB != nil {
+		add(fmt.Sprintf("gpu_vram>=%gGiB", *p.GPUVRAMGiB))
+	}
+	if p.GPUArch != "" {
+		add("gpu_arch=" + p.GPUArch)
+	}
+	if p.OS != "" {
+		add(p.OS)
+	}
+	if p.Arch != "" {
+		add(p.Arch)
+	}
+	if p.DeployEnv != "" {
+		add("deploy_env=" + p.DeployEnv)
+	}
+	return out
+}
+
+// Requires is what a job needs of a worker: every capability listed, every
+// structured predicate, and on each of three independent resource axes at
+// least its minimum free, besides a run slot. CPUs, memory and disk are
+// each a bound between a minimum and a maximum, where a flat scalar has
+// min == max; a requirement that sets only the flat fields has that
+// bound on each axis. Capability predicates never tighten or loosen a
+// bound.
 type Requires struct {
 	Capabilities []string `json:"capabilities"`
+	// Predicates holds optional structured capability predicates; nil
+	// when unset.
+	Predicates *CapabilityPredicates `json:"predicates,omitempty"`
 	// CPU, MemGiB and DiskGiB are each the axis's minimum in the flat
 	// form; they equal Bounds()' minima, and the grant may exceed them
 	// up to each bound's maximum.
@@ -345,33 +475,87 @@ type Requires struct {
 	DiskGiB float64 `json:"disk_gib"`
 	// Bounds are the axes as bounds; nil when every axis is flat, which
 	// is the form a requirement built before bounds existed has.
-	Bounds *Axes `json:"-"`
+	Bounds *Axes `json:"bounds,omitempty"`
 }
 
 // WithBounds returns r with its resource axes set to axes, keeping its
-// capabilities. A bound that is no bound is refused, and r is returned
-// unchanged.
+// capabilities and predicates. A bound that is no bound is refused, and
+// r is returned unchanged. When every axis is flat (min == max), Bounds
+// stays nil so requirements without ranged axes keep their protocol 1
+// form.
 func (r Requires) WithBounds(axes Axes) (Requires, error) {
 	for _, v := range []Bound{axes.CPU, axes.MemGiB, axes.DiskGiB} {
 		if err := v.Err(); err != nil {
 			return r, err
 		}
 	}
-	r.Bounds = &axes
 	r.CPU, r.MemGiB, r.DiskGiB = axes.CPU.Min, axes.MemGiB.Min, axes.DiskGiB.Min
+	if axes.CPU.Flat() && axes.MemGiB.Flat() && axes.DiskGiB.Flat() {
+		r.Bounds = nil
+	} else {
+		r.Bounds = &axes
+	}
 	return r, nil
 }
 
-// needsScarce reports whether j requires nested virtualization, a GPU or
-// KVM, the capabilities a placement preserves.
-func (r Requires) needsScarce() bool {
-	if slices.Contains(r.Capabilities, "nested") || slices.Contains(r.Capabilities, "kvm") {
+func (r Requires) needsNested() bool {
+	if slices.Contains(r.Capabilities, "nested") {
 		return true
 	}
-	return slices.ContainsFunc(r.Capabilities, func(c string) bool {
-		kind, _, _ := strings.Cut(c, ":")
-		return kind == "gpu" || kind == "gpu_vram_gib" || kind == "gpu_arch"
-	})
+	if slices.ContainsFunc(r.Capabilities, func(c string) bool { return strings.TrimSpace(c) == "nested:true" }) {
+		return true
+	}
+	return r.Predicates != nil && r.Predicates.Nested != nil && *r.Predicates.Nested
+}
+
+func (r Requires) needsGPU() bool {
+	if slices.ContainsFunc(r.Capabilities, func(c string) bool {
+		kind, value, hasColon := strings.Cut(c, ":")
+		if !hasColon {
+			return kind == "gpu"
+		}
+		if kind == "gpu" {
+			return !strings.EqualFold(strings.TrimSpace(value), "false")
+		}
+		return kind == "gpu_vram_gib" || kind == "gpu_arch" || kind == "gpu_model"
+	}) {
+		return true
+	}
+	if r.Predicates == nil {
+		return false
+	}
+	p := r.Predicates
+	return (p.GPU != nil && *p.GPU) || p.GPUModel != "" || (p.GPUVRAMGiB != nil && *p.GPUVRAMGiB > 0) || p.GPUArch != ""
+}
+
+func (r Requires) needsKVM() bool {
+	return slices.Contains(r.Capabilities, "kvm")
+}
+
+func (r Requires) requiresCapability(c string) bool {
+	if slices.ContainsFunc(r.Capabilities, func(k string) bool {
+		if k == c {
+			return true
+		}
+		kind, value, hasColon := strings.Cut(k, ":")
+		if !hasColon {
+			return false
+		}
+		return kind == c && strings.TrimSpace(value) != "" && !strings.EqualFold(strings.TrimSpace(value), "false")
+	}) {
+		return true
+	}
+	switch c {
+	case "nested":
+		return r.needsNested()
+	case "gpu":
+		return r.needsGPU()
+	}
+	if r.Predicates == nil {
+		return false
+	}
+	p := r.Predicates
+	return (p.OS != "" && c == p.OS) || (p.Arch != "" && c == p.Arch)
 }
 
 // Issue names the issue a job runs.
@@ -598,10 +782,6 @@ func (g *Grant) String() string {
 // resumes.
 func (out Outcome) peakAttrs() []slog.Attr {
 	attrs := []slog.Attr{}
-	if g := out.Allocated; g != nil {
-		attrs = append(attrs, slog.Float64("allocated_cpu", g.CPU), slog.Float64("allocated_mem_gib", g.MemGiB),
-			slog.Float64("allocated_disk_gib", g.DiskGiB))
-	}
 	if p := out.Peak; p != nil {
 		attrs = append(attrs, slog.Float64("peak_cpu", p.CPUPeak), slog.Float64("peak_mem_gib", p.MemPeakGiB),
 			slog.Float64("peak_disk_gib", p.DiskPeakGiB))
@@ -613,21 +793,33 @@ func (out Outcome) peakAttrs() []slog.Attr {
 	return attrs
 }
 
-// workerAttrs returns what a placement or a refusal logs of a worker: its
-// pressure gate, the pressure behind it, and the GPU it offers.
-func workerAttrs(d Declaration) []slog.Attr {
-	attrs := []slog.Attr{slog.Bool("pressure_gate_open", d.open())}
+type waitingRefusal struct {
+	Worker           string  `json:"worker"`
+	PressureGateOpen bool    `json:"pressure_gate_open"`
+	PSICPU           float64 `json:"psi_cpu,omitempty"`
+	PSIMem           float64 `json:"psi_mem,omitempty"`
+	PSIIO            float64 `json:"psi_io,omitempty"`
+	PSI              float64 `json:"psi,omitempty"`
+	PressureLevel    string  `json:"pressure_level,omitempty"`
+	DeferralReason   string  `json:"deferral_reason,omitempty"`
+	GPU              string  `json:"gpu,omitempty"`
+}
+
+func newWaitingRefusal(id string, d Declaration) waitingRefusal {
+	r := waitingRefusal{
+		Worker:           id,
+		PressureGateOpen: d.open(),
+		PressureLevel:    d.PressureLevel,
+		DeferralReason:   d.DeferralReason,
+		GPU:              d.GPU,
+	}
 	if d.Pressure != nil {
-		attrs = append(attrs, slog.Float64("psi_cpu", d.Pressure.CPU), slog.Float64("psi_mem", d.Pressure.Mem),
-			slog.Float64("psi_io", d.Pressure.IO), slog.Float64("psi", d.Pressure.Score()))
+		r.PSICPU = d.Pressure.CPU
+		r.PSIMem = d.Pressure.Mem
+		r.PSIIO = d.Pressure.IO
+		r.PSI = d.Pressure.Score()
 	}
-	if d.DeferralReason != "" {
-		attrs = append(attrs, slog.String("deferral_reason", d.DeferralReason))
-	}
-	if d.GPU != "" {
-		attrs = append(attrs, slog.String("gpu", d.GPU))
-	}
-	return attrs
+	return r
 }
 
 // Leaser is the lease rule: who holds a job and until when. Only one
@@ -953,6 +1145,7 @@ func (m *Matcher) Adopt(j Job, workerID string) (<-chan Outcome, error) {
 		return nil, err
 	}
 	m.leased[j.ID] = j
+	m.charged[j.ID] = &chargedGrant{Grant: Grant{CPU: j.Requires.CPU, MemGiB: j.Requires.MemGiB, DiskGiB: j.Requires.DiskGiB}, Worker: workerID}
 	delete(m.steps, j.ID)
 	ch := make(chan Outcome, 1)
 	m.ends[j.ID] = ch
@@ -1010,12 +1203,12 @@ func (w *Worker) release(g Grant, machine Machine) {
 	}
 }
 
-// misfits is what a worker's phase 1 refuses a job for; none means the
-// worker is eligible. The refusals are hard filters, in this order: a
-// gone worker, a capability the job requires and the worker lacks, a
-// closed pressure gate, a free run slot, and each resource axis on its
-// own minimum. A worker's free resources never outweigh a capability it
-// lacks.
+// misfits reports what the hard-filter pass refuses a job for on w; none
+// means the worker is eligible. The hard filters apply in order: a gone
+// worker, a capability or predicate the job requires and the worker
+// lacks, a closed pressure gate, a free run slot, and each resource axis
+// checked independently against its minimum. A worker's free resources
+// never outweigh a capability it lacks.
 func misfits(w *Worker, j Job) []string {
 	capability, gate, slots, axes := misfitKinds(w, j)
 	return slices.Concat(capability, gate, slots, axes)
@@ -1028,7 +1221,7 @@ func misfitKinds(w *Worker, j Job) (capability, gate, slots, axes []string) {
 	if w.Gone {
 		return []string{"no check-in since " + w.LastCheckIn.UTC().Format(time.RFC3339)}, nil, nil, nil
 	}
-	capability = lacks(w.Declaration, j.Requires.Capabilities)
+	capability = lacksRequires(w.Declaration, j.Requires)
 	if !w.Declaration.open() {
 		reason := "pressure_gate_closed"
 		if w.Declaration.DeferralReason != "" {
@@ -1040,11 +1233,17 @@ func misfitKinds(w *Worker, j Job) (capability, gate, slots, axes []string) {
 		slots = []string{fmt.Sprintf("all %d run slots in use", w.Declaration.RunSlots)}
 	}
 	a, b := w.Available, j.Requires.bounds()
+	if !b.CPU.Valid() || !b.MemGiB.Valid() || !b.DiskGiB.Valid() {
+		axes = append(axes, "invalid resource bounds")
+		return capability, gate, slots, axes
+	}
 	if a.CPU < b.CPU.Min {
 		axes = append(axes, fmt.Sprintf("%g of %g CPUs free", hundredths(a.CPU), b.CPU.Min))
-	} else if a.MemGiB < b.MemGiB.Min {
+	}
+	if a.MemGiB < b.MemGiB.Min {
 		axes = append(axes, fmt.Sprintf("%g of %g GiB memory free", hundredths(a.MemGiB), b.MemGiB.Min))
-	} else if a.DiskGiB < b.DiskGiB.Min {
+	}
+	if a.DiskGiB < b.DiskGiB.Min {
 		axes = append(axes, fmt.Sprintf("%g of %g GiB disk free", hundredths(a.DiskGiB), b.DiskGiB.Min))
 	}
 	return capability, gate, slots, axes
@@ -1054,12 +1253,12 @@ func misfitKinds(w *Worker, j Job) (capability, gate, slots, axes []string) {
 // charging jobs against it leaves float noise (11.430000000000007).
 func hundredths(x float64) float64 { return math.Round(x*100) / 100 }
 
-// capable reports whether w is not gone, declares every capability j
-// requires and has no closed pressure gate, whatever it has free. It is
-// the phase 1 check a placement counts workers by: a job fewer workers
-// are capable of is placed first.
+// capable reports whether w is not gone, satisfies every capability and
+// predicate j requires, and has an open pressure gate, whatever it has
+// free. Placement counts eligible workers by this hard-filter check so
+// jobs fewer workers can run are placed first.
 func capable(w *Worker, j Job) bool {
-	return !w.Gone && w.Declaration.open() && len(lacks(w.Declaration, j.Requires.Capabilities)) == 0
+	return !w.Gone && w.Declaration.open() && len(lacksRequires(w.Declaration, j.Requires)) == 0
 }
 
 // lacks returns why d does not offer each capability of caps, in order;
@@ -1088,117 +1287,176 @@ func lacks(d Declaration, caps []string) []string {
 	return out
 }
 
+// lacksRequires reports why d fails any legacy capability or structured
+// predicate in r; none means d satisfies all capability predicates.
+func lacksRequires(d Declaration, r Requires) []string {
+	out := lacks(d, r.Capabilities)
+	p := r.Predicates
+	if p == nil {
+		return out
+	}
+	appendUnique := func(msg string) {
+		if !slices.Contains(out, msg) {
+			out = append(out, msg)
+		}
+	}
+	if p.Nested != nil {
+		if *p.Nested && !d.Nested {
+			appendUnique("no nested virtualization")
+		} else if !*p.Nested && d.Nested {
+			appendUnique("nested virtualization not allowed")
+		}
+	}
+	if p.GPU != nil {
+		if *p.GPU && d.GPU == "" {
+			appendUnique("no GPU")
+		} else if !*p.GPU && d.GPU != "" {
+			appendUnique("GPU present when none allowed")
+		}
+	}
+	if p.GPUModel != "" {
+		if d.GPU == "" {
+			appendUnique("no GPU")
+		} else if d.GPU != p.GPUModel {
+			appendUnique("lacks GPU " + p.GPUModel)
+		}
+	}
+	if p.GPUVRAMGiB != nil && *p.GPUVRAMGiB > 0 {
+		if d.GPU == "" {
+			appendUnique("no GPU")
+		} else if !d.HasVRAM(*p.GPUVRAMGiB) {
+			appendUnique(fmt.Sprintf("%g of %g GiB GPU VRAM available", hundredths(d.GPUVRAMGiB), *p.GPUVRAMGiB))
+		}
+	}
+	if p.GPUArch != "" {
+		if d.GPU == "" {
+			appendUnique("no GPU")
+		} else if d.GPUArch != p.GPUArch {
+			appendUnique("lacks GPU arch " + p.GPUArch)
+		}
+	}
+	if p.OS != "" && d.OS != p.OS {
+		appendUnique("lacks OS " + p.OS)
+	}
+	if p.Arch != "" && d.Arch != p.Arch {
+		appendUnique("lacks arch " + p.Arch)
+	}
+	if p.DeployEnv != "" && d.DeployEnv != p.DeployEnv {
+		if d.DeployEnv == "" {
+			appendUnique("no deploy_env " + p.DeployEnv)
+		} else {
+			appendUnique(fmt.Sprintf("deploy_env %s != %s", d.DeployEnv, p.DeployEnv))
+		}
+	}
+	return out
+}
+
 // place decides which of workers takes each of jobs now, charging each
 // worker what its grant takes, and returns the index of its worker per
-// job, -1 for a job that waits. It places in two phases.
+// job, -1 for a job that waits.
 //
-// Phase 1 hard-filters. A job goes only to a worker that is not gone,
-// declares every capability the job requires, has an open pressure gate,
-// has a free run slot, and meets the job's minimum on each of the three
-// resource axes. Jobs fewer workers are capable of are placed first, then
-// in the order given, so a job only a scarce worker can run never waits
-// behind jobs another worker can run.
+// Placement runs in two deterministic passes. The hard-filter pass
+// eliminates any worker that is gone, lacks a required capability or
+// predicate, has a closed pressure gate, lacks a free run slot, or has
+// less headroom than the job's minimum on any independent resource axis.
+// Jobs fewer workers are capable of are placed first, then in queue
+// order, so a job only a scarce worker can run never waits behind jobs
+// another worker can run.
 //
-// Phase 2 scores the workers a job passed phase 1 on, and takes the
-// best: the fewest capabilities the job does not need, then the least
-// capability the declaration offers that the job does not need (nested
-// before a GPU before KVM), then the lowest live pressure, then poller,
-// then the first in order. So a capability-free job leaves a nested or
-// GPU workstation to the jobs that need it, and a pressured host to a
-// calmer one.
+// The scoring pass ranks eligible workers by unused scarce-capability
+// penalty (preserving nested, GPU, and KVM workstations for jobs that
+// need them), then fewest spare capabilities the job does not need,
+// then lowest live PSI pressure, then the polling worker, then
+// lexicographical worker ID.
 func place(workers []Worker, jobs []Job, poller string) []int {
-	where, _ := placing(workers, jobs, poller)
+	_, where, _ := placeWithGrants(workers, jobs, poller)
 	return where
 }
 
-// placing is [place], also returning per job what the worker it went to
-// was charged, a zero grant for a job that waits.
-func placing(workers []Worker, jobs []Job, poller string) ([]int, []Grant) {
+// placeWithGrants is [place], also returning placement evaluation order
+// and per-job granted resources (zero for a job that waits).
+func placeWithGrants(workers []Worker, jobs []Job, poller string) (order, where []int, grants []Grant) {
 	capableOf := make([]int, len(jobs))
-	order := make([]int, len(jobs))
+	order = make([]int, len(jobs))
 	for k, j := range jobs {
 		order[k] = k
 		for i := range workers {
 			if capable(&workers[i], j) {
-				capableOf[k] = capableOf[k] + 1
+				capableOf[k]++
 			}
 		}
 	}
 	sort.SliceStable(order, func(a, b int) bool { return capableOf[order[a]] < capableOf[order[b]] })
-	where := make([]int, len(jobs))
-	grants := make([]Grant, len(jobs))
+	where = make([]int, len(jobs))
+	grants = make([]Grant, len(jobs))
 	for _, k := range order {
 		best, bestScore := -1, candidate{}
 		for i := range workers {
 			if len(misfits(&workers[i], jobs[k])) > 0 {
 				continue
 			}
-			if s := score(&workers[i], jobs[k]); best < 0 || s.better(bestScore, workers[i].ID == poller) {
+			s := score(&workers[i], jobs[k])
+			if best < 0 || s.better(bestScore, workers[i].ID == poller, workers[best].ID == poller, workers[i].ID, workers[best].ID) {
 				best, bestScore = i, s
 			}
 		}
 		where[k] = best
-		if best >= 0 {
-			grants[k] = jobs[k].Requires.bounds().grant(workers[best].Available)
-			workers[best].take(grants[k])
+		if best >= 0 && best < len(workers) {
+			g := jobs[k].Requires.bounds().grant(workers[best].Available)
+			workers[best].take(g)
+			grants[k] = g
 		}
 	}
-	return where, grants
+	return order, where, grants
 }
 
-// candidate is a worker's phase 2 score for one job: lower is better on
+// candidate is a worker's scoring vector for one job: lower is better on
 // every member.
 type candidate struct {
+	scarce int
 	spare  int
-	scarce scarcity
 	psi    float64
 }
 
-// better reports whether c ranks ahead of b, or the same on every member
-// while the caller polls.
-func (c candidate) better(b candidate, polls bool) bool {
-	if c.spare != b.spare {
-		return c.spare < b.spare
-	}
+// better reports whether c ranks ahead of b deterministically.
+func (c candidate) better(b candidate, cPolls, bPolls bool, cID, bID string) bool {
 	if c.scarce != b.scarce {
 		return c.scarce < b.scarce
+	}
+	if c.spare != b.spare {
+		return c.spare < b.spare
 	}
 	if c.psi != b.psi {
 		return c.psi < b.psi
 	}
-	return polls
+	if cPolls != bPolls {
+		return cPolls
+	}
+	return cID < bID
 }
 
-// score ranks w for j: the capabilities it offers that j does not need,
-// the scarcest of them, and its live pressure.
+// score ranks w for j by unused scarce-capability penalty, spare
+// capabilities, and live PSI pressure.
 func score(w *Worker, j Job) candidate {
-	c := candidate{
-		// -1 spares a worker that offers no capability of its own, so a
-		// worker that offers one ranks behind it whatever the count.
-		spare: w.Declaration.spare(j.Requires) - 1,
-		psi:   w.Declaration.pressureScore(),
+	return candidate{
+		scarce: w.Declaration.unusedScarcity(j.Requires),
+		spare:  w.Declaration.spare(j.Requires),
+		psi:    w.Declaration.pressureScore(),
 	}
-	if !j.Requires.needsScarce() {
-		c.scarce = w.Declaration.scarceItem()
-	}
-	return c
 }
 
-// charge records what worker w is charged for leased job id: the
-// placement's grant of its requirement's axes against what w had free.
-func (m *Matcher) chargeLocked(w *Worker, id string, r Requires) {
-	axes := r.bounds()
-	grant := axes.grant(w.Available)
+// chargeGrantLocked records what worker w is charged for leased job id.
+func (m *Matcher) chargeGrantLocked(w *Worker, id string, grant Grant) {
 	m.charged[id] = &chargedGrant{Grant: grant, Worker: w.ID}
 	w.take(grant)
 }
 
-// Poll offers the worker the first queued job that [place] gives it,
-// charging a run slot and the job's resources until its next check-in:
-// a job another worker without a capability the job does not need can
-// take now is left to that worker. It returns false when no job is the
-// worker's, the worker is gone or its check-in was refused, and
-// [ErrUnknownWorker] before the worker's first check-in.
+// Poll offers the worker the first queued job that placement gives it,
+// charging a run slot and the job's granted resources until its next
+// check-in: a job another worker without a capability the job does not
+// need can take now is left to that worker. It returns false when no
+// job is the worker's, the worker is gone or its check-in was refused,
+// and [ErrUnknownWorker] before the worker's first check-in.
 func (m *Matcher) Poll(workerID string) (Offer, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1213,11 +1471,12 @@ func (m *Matcher) Poll(workerID string) (Offer, bool, error) {
 		return Offer{}, false, nil
 	}
 	workers := m.workersLocked()
-	where := place(workers, m.pending, workerID)
-	for i, j := range m.pending {
+	order, where, grants := placeWithGrants(workers, m.pending, workerID)
+	for _, i := range order {
 		if where[i] < 0 || workers[where[i]].ID != workerID {
 			continue
 		}
+		j := m.pending[i]
 		ls, err := m.leaser.Acquire(j.ID, workerID, m.now())
 		if err != nil {
 			continue
@@ -1236,7 +1495,7 @@ func (m *Matcher) Poll(workerID string) (Offer, bool, error) {
 			// the queue above; endLocked drops the channel.
 			ch <- workerID
 		}
-		m.chargeLocked(w, j.ID, j.Requires)
+		m.chargeGrantLocked(w, j.ID, grants[i])
 		flows := make(map[string]FlowAccess, len(j.Flows))
 		for name, u := range j.Flows {
 			flows[name] = FlowAccess{URL: u, Token: toks[name]}
@@ -1274,10 +1533,17 @@ func (m *Matcher) Placeable(r Requires, ahead ...Requires) ([]string, bool) {
 // every capability in caps, whatever it has free now. A job that no
 // such worker exists for would wait for a worker that may never come.
 func (m *Matcher) Capable(caps []string) bool {
+	return m.CapableRequires(Requires{Capabilities: caps})
+}
+
+// CapableRequires reports whether a checked-in worker that is not gone
+// satisfies every capability and structured predicate in r, whatever it
+// has free now.
+func (m *Matcher) CapableRequires(r Requires) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, w := range m.workersLocked() {
-		if !w.Gone && !slices.ContainsFunc(caps, func(c string) bool { return !w.Declaration.has(c) }) {
+		if !w.Gone && w.Declaration.Satisfies(r) {
 			return true
 		}
 	}
@@ -1444,14 +1710,15 @@ func (m *Matcher) chargedOf(jobID string, j Job) Grant {
 }
 
 // handoffOf is what an attempt that ended leaves the job's next host.
+// When the worker reports its actual allocated resources, prefer that over
+// Sortie's initial placement estimate.
 func (m *Matcher) handoffOf(j Job, jobID string, attempt int, out Outcome) Handoff {
-	h := Handoff{Job: jobID, Attempt: attempt, Allocated: m.chargedOf(jobID, j), Peak: out.Peak,
-		Yielded: out.Yielded, YieldReason: out.YieldReason, ResumeSnapshotRef: out.ResumeSnapshotRef, At: m.now().UTC()}
-	// A report that sends no grant is granted what Sortie charged.
-	if out.Allocated != nil && (h.Allocated == Grant{}) {
-		h.Allocated = *out.Allocated
+	alloc := m.chargedOf(jobID, j)
+	if out.Allocated != nil {
+		alloc = *out.Allocated
 	}
-	return h
+	return Handoff{Job: jobID, Attempt: attempt, Allocated: alloc, Peak: out.Peak,
+		Yielded: out.Yielded, YieldReason: out.YieldReason, ResumeSnapshotRef: out.ResumeSnapshotRef, At: m.now().UTC()}
 }
 
 // logReport logs how a reported attempt ended with the bounds it asked
@@ -1562,12 +1829,12 @@ func (m *Matcher) Snapshot() State {
 	return s
 }
 
-// waitingForPoll is why a job waits when no worker's phase 1 refuses it:
-// every eligible worker is taken by the jobs ahead of it.
+// waitingForPoll is why a job waits when no worker's hard-filter pass
+// refuses it: every eligible worker is taken by the jobs ahead of it.
 const waitingForPoll = "waiting for a worker to poll"
 
-// waiting says why j waits: per worker, what its phase 1 refuses the job
-// for.
+// waiting says why j waits: per worker, what the hard-filter pass
+// refuses the job for.
 func waiting(j Job, workers []Worker) []string {
 	out, _ := waitingReasons(j, workers)
 	return out
@@ -1596,11 +1863,12 @@ func waitingReasons(j Job, workers []Worker) ([]string, []string) {
 	return out, reasons
 }
 
-// refusalReasons names what phase 1 refused j to w for, each a typed
-// reason a log counts and a calibration folds: "capability:<c>" for a
-// capability predicate w lacks, "psi_gate" for a closed gate, with the
-// worker's own reason as "deferral:<r>", "run_slots" for none free, and
-// "cpu_min", "mem_min" or "disk_min" for each axis under its minimum.
+// refusalReasons names what hard filtering refused j to w for, each a
+// typed reason a log counts and a calibration folds: "capability:<c>"
+// for a capability or predicate w lacks, "psi_gate" for a closed gate,
+// with the worker's own reason as "deferral:<r>", "run_slots" for none
+// free, and "cpu_min", "mem_min" or "disk_min" for each axis under its
+// minimum.
 func refusalReasons(w *Worker, j Job, capability, gate, slots, axes []string) []string {
 	var out []string
 	for _, why := range capability {
@@ -1633,16 +1901,30 @@ func refusalReasons(w *Worker, j Job, capability, gate, slots, axes []string) []
 // predicateOf returns the capability predicate a refusal of lacks names.
 func predicateOf(why string) string {
 	switch {
-	case why == "no nested virtualization":
+	case why == "no nested virtualization" || why == "nested virtualization not allowed":
 		return "nested"
+	case why == "no GPU" || why == "GPU present when none allowed":
+		return "gpu"
 	case why == "no KVM":
 		return "kvm"
-	case why == "no GPU":
-		return "gpu"
 	case strings.HasPrefix(why, "no GPU of ") && strings.HasSuffix(why, " GiB VRAM"):
 		return "gpu_vram_gib:" + strings.TrimSuffix(strings.TrimPrefix(why, "no GPU of "), " GiB VRAM")
+	case strings.HasSuffix(why, " GiB GPU VRAM available"):
+		return "gpu_vram_gib"
 	case strings.HasPrefix(why, "no GPU of architecture "):
 		return "gpu_arch:" + strings.TrimPrefix(why, "no GPU of architecture ")
+	case strings.HasPrefix(why, "lacks GPU arch "):
+		return "gpu_arch:" + strings.TrimPrefix(why, "lacks GPU arch ")
+	case strings.HasPrefix(why, "lacks GPU "):
+		return "gpu_model:" + strings.TrimPrefix(why, "lacks GPU ")
+	case strings.HasPrefix(why, "lacks OS "):
+		return "os:" + strings.TrimPrefix(why, "lacks OS ")
+	case strings.HasPrefix(why, "lacks arch "):
+		return "arch:" + strings.TrimPrefix(why, "lacks arch ")
+	case strings.HasPrefix(why, "no deploy_env "):
+		return "deploy_env:" + strings.TrimPrefix(why, "no deploy_env ")
+	case strings.HasPrefix(why, "deploy_env "):
+		return "deploy_env"
 	}
 	return strings.TrimPrefix(why, "lacks capability ")
 }
@@ -1653,6 +1935,13 @@ func predicateOf(why string) string {
 // it said of its pressure.
 func logWaiting(j Job, workers []Worker, why, reasons []string) {
 	b := j.Requires.bounds()
+	refusals := make([]waitingRefusal, 0, len(workers))
+	for i := range workers {
+		if len(misfits(&workers[i], j)) == 0 {
+			continue
+		}
+		refusals = append(refusals, newWaitingRefusal(workers[i].ID, workers[i].Declaration))
+	}
 	attrs := []slog.Attr{
 		slog.String("job", j.ID), slog.Int("attempt", j.Attempt),
 		slog.Float64("cpu_min", b.CPU.Min), slog.Float64("mem_gib_min", b.MemGiB.Min), slog.Float64("disk_gib_min", b.DiskGiB.Min),
@@ -1661,12 +1950,8 @@ func logWaiting(j Job, workers []Worker, why, reasons []string) {
 	if len(reasons) > 0 {
 		attrs = append(attrs, slog.Any("reasons", reasons))
 	}
-	for i := range workers {
-		if len(misfits(&workers[i], j)) == 0 {
-			continue
-		}
-		worker := append([]slog.Attr{slog.String("worker", workers[i].ID)}, workerAttrs(workers[i].Declaration)...)
-		attrs = append(attrs, slog.Attr{Key: "refusals", Value: slog.GroupValue(worker...)})
+	if len(refusals) > 0 {
+		attrs = append(attrs, slog.Any("refusals", refusals))
 	}
 	slog.LogAttrs(context.Background(), slog.LevelInfo, "job waits for a worker", attrs...)
 }
