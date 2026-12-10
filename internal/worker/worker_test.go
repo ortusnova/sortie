@@ -230,7 +230,7 @@ func TestACompleteCheckIn(t *testing.T) {
 		t.Fatal(r.Code, r.Body)
 	}
 	want := Declaration{OS: "linux", Arch: "x86_64", KVM: true, Nested: true, Backends: []string{"smolvm"},
-		RunSlots: 2, Running: 1, Free: Free{CPU: 16, MemGiB: 52, DiskGiB: 210}}
+		RunSlots: 2, Running: 1, Free: Free{CPU: 16, MemGiB: 52, DiskGiB: 210}, PressureGateOpen: true}
 	w := m.Snapshot().Workers[0]
 	if w.ID != "taichi" || !reflect.DeepEqual(w.Declaration, want) || !w.LastCheckIn.Equal(c.now()) {
 		t.Fatalf("%+v", w)
