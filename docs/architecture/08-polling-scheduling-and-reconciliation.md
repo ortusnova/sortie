@@ -382,21 +382,23 @@ Part G: Auto-merge reconciliation (when `reactions.auto_merge` is configured)
 
 Activation gate: `reactions.auto_merge.provider` non-empty AND `state.AutoMergePreflightFailed == false`. An entry with a standing escalation is processed even after the preflight failed, because items 2 and 3 spare it.
 
-If `state.AutoMergePreflightRetryDueAt` is non-zero and `now >= AutoMergePreflightRetryDueAt`, run the scope-verification preflight first and clear or re-arm the flags before processing entries.
+When run from the orchestrator event loop, all blocking auto-merge I/O (the one-shot preflight retry, review-gate reads, `GetMergeability`, `GetReviewDecision`, `GetCIStatus`, click-proofs reads, and `MergePR`) executes asynchronously off the event loop in bounded background goroutines tracked by `state.TrackerOpsWg` with per-operation timeouts (default 30 seconds) and a bounded worker concurrency cap (default 4). Per-issue in-flight deduplication (`state.AutoMergeInFlight`) skips launching a duplicate check or merge for an issue whose worker is still running, leaving the entry in `pending_reactions` until the worker applies its outcome back on the event loop via `runOnLoop`. Completing workers release their slot and trigger a follow-up refresh when another eligible entry is waiting or when a merge completes (nudging the issue's `merge-completion` watch due so Part J observes the merge immediately).
 
-For each entry in `pending_reactions` with kind `merge`:
+If `state.AutoMergePreflightRetryDueAt` is non-zero and `now >= AutoMergePreflightRetryDueAt`, consume the timestamp and run the scope-verification preflight (off the event loop when async, holding non-escalated entries until it resolves) and update `state.AutoMergePreflightFailed`.
 
-1. Remove the entry from the `pending_reactions` map.
+For each entry in `pending_reactions` with kind `merge` (sorted deterministically by key):
+
+1. Skip the entry without mutating it when `state.AutoMergeInFlight[issue_id]` is set, or when the one-shot preflight retry is in flight and the entry holds no standing escalation.
 2. Drop with a WARN log when `state.AutoMergePreflightFailed == true`, unless the entry holds a standing escalation.
-3. Drop when the entry's age, measured from its creation, exceeds the configured `reactions.auto_merge.watch_window_ms` (default `1800000`, thirty minutes; `0` removes the bound), unless the entry holds a standing escalation.
-4. Re-enqueue when `now < pending.PendingRetryAt`.
+3. Drop when the entry's age, measured from its creation, exceeds the configured `reactions.auto_merge.watch_window_ms` (default `1800000`, thirty minutes; `0` removes the bound), unless the entry holds a standing escalation or watches a `sortie-review:ui` story (when a review gate is configured and the story kind is not yet known, the watch window is checked after the review gate classifies it).
+4. Leave queued when `now < pending.PendingRetryAt`.
 5. Escalate when `MaxRetries > 0` and `reaction_attempts[issue_id:merge] >= MaxRetries`; a configured `MaxRetries` of `0` disables count-based escalation instead of firing it immediately (Section 11C.6). An entry with a standing escalation makes no merge call and applies no action; it re-enqueues after item 6 unless a read ends the escalation (Section 11C.6).
-6. Fetch mergeability via `SCMAdapter.GetMergeability`. When the read reports the pull request already merged, whatever its mergeability, record the merged outcome with the `merge` path (Section 4.1.8) and drop the entry: delete the issue's `merge` attempt counter and its `merge` fingerprint, log at INFO, and stop. The drop emits no event, deletes no branch, changes no metric, and leaves the entries, counters, and fingerprints of every other kind alone. Otherwise re-enqueue on transport error or `MergeabilityUnknown`, and re-enqueue with poll interval on `Draft`, `Dirty`, or `Blocked`.
+6. Fetch mergeability via `SCMAdapter.GetMergeability` (off-loop when async). When the read reports the pull request already merged, whatever its mergeability, record the merged outcome with the `merge` path (Section 4.1.8) and drop the entry: delete the issue's `merge` attempt counter and its `merge` fingerprint, log at INFO, and stop. The drop emits no event, deletes no branch, changes no metric, and leaves the entries, counters, and fingerprints of every other kind alone. Otherwise re-enqueue on transport error or `MergeabilityUnknown`, and re-enqueue with poll interval on `Draft`, `Dirty`, or `Blocked`.
 7. Fetch review decision via `SCMAdapter.GetReviewDecision`; re-enqueue when not `APPROVED` or `NOT_REQUIRED`.
 8. When `require_ci == true`, fetch CI status via `SCMAdapter.GetCIStatus`; re-enqueue when not `success`.
-9. Compute the fingerprint from `(head_sha, review_decision)`; upsert into `reaction_fingerprints` with `kind = "merge"`. Skip when the stored fingerprint matches and is marked dispatched.
-10. Call `SCMAdapter.MergePR` with the configured strategy and the observed head SHA; increment `reaction_attempts[issue_id:merge]`.
-11. On success: record the merged outcome with the `merge` path (Section 4.1.8); emit the `auto_merge.merged` event to its subscribers; delete the branch when `delete_branch == true`; clear the fingerprint; remove the pending entry; increment `sortie_reactions_auto_merge_total{result="merged"}`.
+9. Re-verify on the event loop that the pending entry is still present and eligible, compute the fingerprint from `(head_sha, review_decision)`, and upsert into `reaction_fingerprints` with `kind = "merge"`. Skip when the stored fingerprint matches and is marked dispatched.
+10. Call `SCMAdapter.MergePR` (off-loop when async) with the configured strategy and the observed head SHA; apply the outcome on the event loop and increment `reaction_attempts[issue_id:merge]`.
+11. On success: record the merged outcome with the `merge` path (Section 4.1.8); emit the `auto_merge.merged` event to its subscribers; delete the branch when `delete_branch == true`; clear the fingerprint; remove the pending entry; increment `sortie_reactions_auto_merge_total{result="merged"}`; and, when async, nudge the issue's `merge-completion` watch due and trigger a follow-up refresh.
 
 Error dispositions:
 
@@ -432,7 +434,7 @@ Part J: Merge completion reconciliation (when `reactions.merge_completion` is co
 - Upsert the merge commit identifier into `reaction_fingerprints` under kind `merge-completion`; skip an entry already latched to that identifier.
 - Call `TrackerAdapter.TransitionIssue` to the configured `target_state`. Route a failure by the tracker error taxonomy: retry with backoff up to `max_retries` then escalate for transport and API failures, escalate immediately for auth and payload failures, and stop without escalating for a not-found issue. An escalation keeps the entry pending and makes no further transition call until it ends; a restart resumes one call (Section 11G.6).
 - Unlike the CI, review, bot-review, merge-conflict, and auto-merge kinds in this list, a pending entry of this kind carries no general expiry, the same posture as the label-review and label-fix kinds (Parts H and I): a merge can wait on human review for days. Only the post-merge missing-identifier condition has the fixed thirty-minute bound; the entry is also bounded by the issue leaving the handoff state and by the pending-reaction recovery lookback.
-- Placed last so a merge the orchestrator performed earlier in the same tick, in Part G, is observed on this same pass.
+- Placed last so a synchronous merge performed earlier in the same tick is observed on this same pass; when Part G completes a merge asynchronously off the event loop, it nudges the issue's `merge-completion` watch due and triggers a follow-up refresh so Part J observes the merge promptly.
 - See §11G for the full contract.
 
 ### 8.6 Startup Terminal Workspace Cleanup

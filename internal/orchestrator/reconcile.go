@@ -165,6 +165,39 @@ type ReconcileParams struct {
 	// recovery paths gate on this flag.
 	AutoMergeReactionConfigured bool
 
+	// AutoMergeRunOnLoop, when non-nil, executes blocking auto-merge I/O
+	// off the event loop in bounded background goroutines tracked by
+	// state.TrackerOpsWg and applies state transitions back on the event
+	// loop through this callback. When nil, reconcileAutoMerge runs
+	// inline on the caller's goroutine.
+	AutoMergeRunOnLoop func(ctx context.Context, apply func(loopCtx context.Context)) loopOutcome
+
+	// AutoMergeSem bounds concurrent asynchronous auto-merge workers when
+	// AutoMergeRunOnLoop is non-nil. When nil, a semaphore bounded by
+	// AutoMergeMaxWorkers (or defaultAutoMergeMaxWorkers) is lazily
+	// initialized on State.
+	AutoMergeSem chan struct{}
+
+	// AutoMergeMaxWorkers configures the worker concurrency cap when
+	// AutoMergeRunOnLoop is non-nil and AutoMergeSem is nil. Values <= 0
+	// default to defaultAutoMergeMaxWorkers.
+	AutoMergeMaxWorkers int
+
+	// AutoMergeOpTimeout bounds each blocking network, SCM, review-gate,
+	// click-proofs, or merge operation performed by an asynchronous
+	// auto-merge worker. Values <= 0 default to defaultAutoMergeOpTimeout.
+	AutoMergeOpTimeout time.Duration
+
+	// OnAutoMergeWake, when non-nil, is called after an asynchronous
+	// auto-merge worker releases its slot and either completed a merge
+	// (for merge_completion follow-up) or left eligible due auto-merge
+	// work waiting on a worker slot or preflight retry.
+	OnAutoMergeWake func()
+
+	// OnAutoMergeApplied, when non-nil, is called on the event loop after
+	// an asynchronous auto-merge worker applies a state update.
+	OnAutoMergeApplied func()
+
 	// BotReviewConfig holds bot-review reaction configuration. Only read
 	// when BotReviewConfigured is true.
 	BotReviewConfig BotReviewReactionConfig
@@ -337,8 +370,10 @@ func ReconcileRunningIssues(state *State, params ReconcileParams) {
 	reconcileMergeConflicts(state, params, log, ctx, metrics)
 
 	// Poll auto-merge preconditions for issues with pending merge
-	// reactions. Runs LAST so the CI and review reconcile passes have
-	// already updated their state before the merge call inspects it.
+	// reactions. Runs after the CI, review, bot-review, and
+	// merge-conflict passes so those passes have updated their state
+	// first. When AutoMergeRunOnLoop is set, blocking I/O executes
+	// asynchronously off the event loop in bounded background workers.
 	phase("reconcile.auto_merge")
 	reconcileAutoMerge(state, params, log, ctx, metrics)
 

@@ -266,6 +266,17 @@ type OrchestratorParams struct {
 
 	AutoMergeReactionConfigured bool
 
+	// AutoMergeMaxWorkers bounds concurrent asynchronous auto-merge
+	// background workers launched from the event loop. Values <= 0
+	// default to defaultAutoMergeMaxWorkers.
+	AutoMergeMaxWorkers int
+
+	// AutoMergeOpTimeout bounds each individual blocking network, SCM,
+	// review-gate, click-proofs, or merge operation run by an
+	// asynchronous auto-merge worker. Values <= 0 default to
+	// defaultAutoMergeOpTimeout.
+	AutoMergeOpTimeout time.Duration
+
 	// BotReviewConfig holds validated bot-review configuration. Zero when
 	// BotReviewConfigured is false.
 	BotReviewConfig BotReviewReactionConfig
@@ -437,6 +448,8 @@ type Orchestrator struct {
 	reviewReactionConfigured          bool
 	autoMergeConfig                   AutoMergeReactionConfig
 	autoMergeReactionConfigured       bool
+	autoMergeSem                      chan struct{}
+	autoMergeOpTimeout                time.Duration
 	botReviewConfig                   BotReviewReactionConfig
 	botReviewReactionConfigured       bool
 	mergeConflictConfig               MergeConflictReactionConfig
@@ -603,6 +616,11 @@ func NewOrchestrator(params OrchestratorParams) *Orchestrator {
 		ciTriage = params.WorkflowManager.Config().CIFeedback.Triage
 	}
 
+	autoMergeMaxWorkers := params.AutoMergeMaxWorkers
+	if autoMergeMaxWorkers <= 0 {
+		autoMergeMaxWorkers = defaultAutoMergeMaxWorkers
+	}
+
 	o := &Orchestrator{
 		state:                             params.State,
 		logger:                            logger,
@@ -650,6 +668,8 @@ func NewOrchestrator(params OrchestratorParams) *Orchestrator {
 		reviewReactionConfigured:          params.ReviewConfigured,
 		autoMergeConfig:                   params.AutoMergeConfig,
 		autoMergeReactionConfigured:       params.AutoMergeReactionConfigured,
+		autoMergeSem:                      make(chan struct{}, autoMergeMaxWorkers),
+		autoMergeOpTimeout:                params.AutoMergeOpTimeout,
 		botReviewConfig:                   params.BotReviewConfig,
 		botReviewReactionConfigured:       params.BotReviewConfigured,
 		mergeConflictConfig:               params.MergeConflictConfig,
@@ -1328,31 +1348,38 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 	// Reconcile unconditionally so in-flight workers are monitored even when
 	// dispatch is skipped.
 	ReconcileRunningIssues(o.state, ReconcileParams{
-		ReviewGate:                        planReviewGate(cfg, o.trackerAdapter, o.store),
-		OperatorComments:                  planOperatorComments(cfg, o.trackerAdapter, o.prCommentReader),
-		ClickProofs:                       planClickProofs(cfg, o.prCommentReader),
-		TrackerAdapter:                    o.trackerAdapter,
-		Router:                            o.router,
-		ActiveStates:                      cfg.Tracker.ActiveStates,
-		TerminalStates:                    cfg.Tracker.TerminalStates,
-		HandoffState:                      cfg.Tracker.HandoffState,
-		StallTimeoutMS:                    cfg.Agent.StallTimeoutMS,
-		ToolCallTimeoutMS:                 cfg.Agent.ToolCallTimeoutMS,
-		MaxRetryBackoffMS:                 cfg.Agent.MaxRetryBackoffMS,
-		Store:                             o.store,
-		OnRetryFire:                       o.onRetryFire,
-		Ctx:                               ctx,
-		Logger:                            o.logger,
-		Metrics:                           o.metrics,
-		CIProvider:                        o.ciProvider,
-		CIFeedback:                        cfg.CIFeedback,
-		CIWatchWindow:                     time.Duration(cfg.CIFeedback.WatchWindowMS) * time.Millisecond,
-		SCMAdapter:                        o.scmAdapter,
-		ReviewConfig:                      o.reviewConfig,
-		ReviewPendingTTL:                  time.Duration(o.reviewConfig.WatchWindowMS) * time.Millisecond,
-		AutoMergeConfig:                   o.autoMergeConfig,
-		AutoMergePendingTTL:               time.Duration(o.autoMergeConfig.WatchWindowMS) * time.Millisecond,
-		AutoMergeReactionConfigured:       o.autoMergeReactionConfigured,
+		ReviewGate:                  planReviewGate(cfg, o.trackerAdapter, o.store),
+		OperatorComments:            planOperatorComments(cfg, o.trackerAdapter, o.prCommentReader),
+		ClickProofs:                 planClickProofs(cfg, o.prCommentReader),
+		TrackerAdapter:              o.trackerAdapter,
+		Router:                      o.router,
+		ActiveStates:                cfg.Tracker.ActiveStates,
+		TerminalStates:              cfg.Tracker.TerminalStates,
+		HandoffState:                cfg.Tracker.HandoffState,
+		StallTimeoutMS:              cfg.Agent.StallTimeoutMS,
+		ToolCallTimeoutMS:           cfg.Agent.ToolCallTimeoutMS,
+		MaxRetryBackoffMS:           cfg.Agent.MaxRetryBackoffMS,
+		Store:                       o.store,
+		OnRetryFire:                 o.onRetryFire,
+		Ctx:                         ctx,
+		Logger:                      o.logger,
+		Metrics:                     o.metrics,
+		CIProvider:                  o.ciProvider,
+		CIFeedback:                  cfg.CIFeedback,
+		CIWatchWindow:               time.Duration(cfg.CIFeedback.WatchWindowMS) * time.Millisecond,
+		SCMAdapter:                  o.scmAdapter,
+		ReviewConfig:                o.reviewConfig,
+		ReviewPendingTTL:            time.Duration(o.reviewConfig.WatchWindowMS) * time.Millisecond,
+		AutoMergeConfig:             o.autoMergeConfig,
+		AutoMergePendingTTL:         time.Duration(o.autoMergeConfig.WatchWindowMS) * time.Millisecond,
+		AutoMergeReactionConfigured: o.autoMergeReactionConfigured,
+		AutoMergeRunOnLoop:          o.runOnLoop,
+		AutoMergeSem:                o.autoMergeSem,
+		AutoMergeOpTimeout:          o.autoMergeOpTimeout,
+		OnAutoMergeWake: func() {
+			o.RefreshFunc()()
+		},
+		OnAutoMergeApplied:                o.notifyObservers,
 		BotReviewConfig:                   o.botReviewConfig,
 		BotReviewPendingTTL:               time.Duration(o.botReviewConfig.WatchWindowMS) * time.Millisecond,
 		BotReviewConfigured:               o.botReviewReactionConfigured,
