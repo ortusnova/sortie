@@ -161,6 +161,7 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 			applyAutoMergePreflightRetryResult(state, passed, retryErr)
 		}
 	}
+	preflightRetryWaiting := !state.AutoMergePreflightRetryDueAt.IsZero() && !now.Before(state.AutoMergePreflightRetryDueAt)
 
 	// Collect and sort auto-merge keys so bounded worker slots are
 	// assigned deterministically across ticks.
@@ -196,10 +197,11 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 
 		entryLog := logging.WithIssue(log, pending.IssueID, pending.Identifier)
 
-		// While the one-shot preflight retry is running off-loop, leave
-		// non-escalated entries queued until the retry resolves rather
-		// than dropping them prematurely.
-		if state.AutoMergePreflightInFlight && !pending.escalationStands() {
+		// While the one-shot preflight retry is due and waiting for a
+		// worker slot or running off-loop, leave non-escalated entries
+		// queued until the retry resolves rather than dropping them
+		// prematurely.
+		if (state.AutoMergePreflightInFlight || preflightRetryWaiting) && !pending.escalationStands() {
 			continue
 		}
 

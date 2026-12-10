@@ -1214,3 +1214,120 @@ func TestAsyncAutoMerge_ReviewGateAndClickProofsRunOffLoop(t *testing.T) {
 		return nil
 	})
 }
+
+// TestAsyncAutoMerge_PreflightRetryWaitingForSlotPreservesPendingEntries
+// proves that when a due preflight retry cannot immediately acquire a worker
+// slot because the pool is saturated by an escalated entry, non-escalated
+// pending entries are held in place instead of dropped, and once the slot
+// frees the retry runs and unblocks the pending entry to merge.
+func TestAsyncAutoMerge_PreflightRetryWaitingForSlotPreservesPendingEntries(t *testing.T) {
+	t.Parallel()
+
+	const escalatedID = "AM-PF-ESC"
+	const normalID = "AM-PF-NORMAL"
+
+	escEntered := make(chan struct{}, 1)
+	escRelease := make(chan struct{})
+	var escReleaseOnce sync.Once
+	releaseEsc := func() { escReleaseOnce.Do(func() { close(escRelease) }) }
+	t.Cleanup(releaseEsc)
+
+	baseSCM := &controlledSCMAdapter{
+		getMergeabilityFn: func(ctx context.Context, prNumber int, _, _ string) (domain.PRMergeStatus, error) {
+			if prNumber == 101 {
+				escEntered <- struct{}{}
+				select {
+				case <-escRelease:
+					return domain.PRMergeStatus{Closed: true}, nil
+				case <-ctx.Done():
+					return domain.PRMergeStatus{}, ctx.Err()
+				}
+			}
+			return domain.PRMergeStatus{Mergeability: domain.MergeabilityClean, HeadSHA: "sha-normal"}, nil
+		},
+		getReviewDecisionFn: func(_ context.Context, _ int, _, _ string) (domain.ReviewDecision, error) {
+			return domain.ReviewDecisionApproved, nil
+		},
+		getCIStatusFn: func(_ context.Context, _ int, _, _ string) (string, error) {
+			return "success", nil
+		},
+		mergePRFn: func(_ context.Context, _ int, _, _ string, _ domain.MergeStrategy, _, _, _ string) (domain.MergeResult, error) {
+			return domain.MergeResult{SHA: "sha-merged-normal", Merged: true}, nil
+		},
+	}
+	verifier := &blockingScopeVerifierAdapter{
+		scopeVerifierAdapter: scopeVerifierAdapter{scm: baseSCM},
+		verifyFn: func(context.Context) ([]string, []string, error) {
+			return []string{"repo"}, nil, nil
+		},
+	}
+
+	metrics := newAsyncAutoMergeMetrics()
+	tracker := newAsyncAutoMergeTracker()
+	o := newAsyncAutoMergeOrchestrator(t, verifier, tracker, discardLogger(), metrics, 1, 0, false)
+	ctx := startAsyncOrchestrator(t, o)
+
+	now := time.Now().UTC()
+	escPending := newAutoMergePending(escalatedID, 101)
+	escPending.CreatedAt = now
+	escPending.EscalatedAt = now.Add(-time.Minute)
+	escPending.EscalationTrigger = EscalationTriggerBudget
+
+	// Start with preflight failed and no retry due yet; occupy the sole
+	// worker slot with the escalated entry's mergeability read.
+	if outcome := o.runOnLoop(ctx, func(context.Context) {
+		o.state.AutoMergePreflightFailed = true
+		o.state.PendingReactions[ReactionKey(escalatedID, ReactionKindAutoMerge)] = escPending
+	}); outcome != loopRan {
+		t.Fatalf("runOnLoop(setup escalated) = %v, want loopRan", outcome)
+	}
+
+	o.RefreshFunc()()
+	waittest.Receive(t, escEntered, "escalated worker occupied the sole slot")
+
+	// Now make the preflight retry due and add a non-escalated entry while
+	// the worker pool is saturated.
+	normalPending := newAutoMergePending(normalID, 102)
+	normalPending.CreatedAt = now
+	if outcome := o.runOnLoop(ctx, func(context.Context) {
+		o.state.AutoMergePreflightRetryDueAt = now.Add(-time.Second)
+		o.state.PendingReactions[ReactionKey(normalID, ReactionKindAutoMerge)] = normalPending
+	}); outcome != loopRan {
+		t.Fatalf("runOnLoop(setup normal) = %v, want loopRan", outcome)
+	}
+
+	// Run a tick while the slot is occupied: the due preflight retry cannot
+	// start yet, and the non-escalated entry must NOT be dropped.
+	triggerAndWaitForPoll(t, o, metrics)
+
+	var normalPresent bool
+	if outcome := o.runOnLoop(ctx, func(context.Context) {
+		_, normalPresent = o.state.PendingReactions[ReactionKey(normalID, ReactionKindAutoMerge)]
+	}); outcome != loopRan {
+		t.Fatalf("runOnLoop(check) = %v, want loopRan", outcome)
+	}
+	if !normalPresent {
+		t.Fatal("non-escalated entry was prematurely dropped while due preflight retry waited for a worker slot")
+	}
+
+	// Free the slot; the completing escalated worker wakes the loop, which
+	// runs the preflight retry and then merges the preserved normal entry.
+	releaseEsc()
+
+	waittest.Until(t, func() error {
+		if got := metrics.mergedCount(); got != 1 {
+			return fmt.Errorf("merged count = %d, want 1", got)
+		}
+		var failed, normalStillPending bool
+		if outcome := o.runOnLoop(ctx, func(context.Context) {
+			failed = o.state.AutoMergePreflightFailed
+			_, normalStillPending = o.state.PendingReactions[ReactionKey(normalID, ReactionKindAutoMerge)]
+		}); outcome != loopRan {
+			return fmt.Errorf("runOnLoop = %v", outcome)
+		}
+		if failed || normalStillPending {
+			return fmt.Errorf("failed=%v normalStillPending=%v, want false, false", failed, normalStillPending)
+		}
+		return nil
+	})
+}
