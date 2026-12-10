@@ -301,7 +301,7 @@ func TestRepositoryPolicyMatchesTheSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%s: %v", repositoryPolicy, err)
 	}
-	for _, host := range []string{"proxy.golang.org", "sum.golang.org"} {
+	for _, host := range []string{"proxy.golang.org", "sum.golang.org", "storage.googleapis.com"} {
 		if !slices.Contains(p.HostNames(), host) {
 			t.Errorf("%s lists no %s", repositoryPolicy, host)
 		}
