@@ -1331,3 +1331,206 @@ func TestAsyncAutoMerge_PreflightRetryWaitingForSlotPreservesPendingEntries(t *t
 		return nil
 	})
 }
+
+// TestAsyncAutoMerge_ReplacedOrRemovedDuringMergePRPreservesState proves
+// that when an in-flight MergePR finishes after its pending entry was
+// removed (with an already-merged conflict) or replaced by a newer entry
+// (with a merge success), the result handler neither leaks an attempt
+// counter nor deletes the replacement entry.
+func TestAsyncAutoMerge_ReplacedOrRemovedDuringMergePRPreservesState(t *testing.T) {
+	t.Parallel()
+
+	t.Run("removed while MergePR in flight discards already-merged conflict", func(t *testing.T) {
+		t.Parallel()
+
+		const issueID = "AM-RM-CONFLICT"
+		mergeEntered := make(chan struct{}, 1)
+		mergeRelease := make(chan struct{})
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(mergeRelease) }) })
+
+		scm := &controlledSCMAdapter{
+			getMergeabilityFn: func(_ context.Context, _ int, _, _ string) (domain.PRMergeStatus, error) {
+				return domain.PRMergeStatus{Mergeability: domain.MergeabilityClean, HeadSHA: "sha-rm"}, nil
+			},
+			getReviewDecisionFn: func(_ context.Context, _ int, _, _ string) (domain.ReviewDecision, error) {
+				return domain.ReviewDecisionApproved, nil
+			},
+			getCIStatusFn: func(_ context.Context, _ int, _, _ string) (string, error) {
+				return "success", nil
+			},
+			mergePRFn: func(ctx context.Context, _ int, _, _ string, _ domain.MergeStrategy, _, _, _ string) (domain.MergeResult, error) {
+				mergeEntered <- struct{}{}
+				select {
+				case <-mergeRelease:
+					return domain.MergeResult{}, &domain.SCMError{Kind: domain.ErrSCMConflict, Message: "Pull Request is already merged"}
+				case <-ctx.Done():
+					return domain.MergeResult{}, ctx.Err()
+				}
+			},
+		}
+
+		metrics := newAsyncAutoMergeMetrics()
+		tracker := newAsyncAutoMergeTracker()
+		o := newAsyncAutoMergeOrchestrator(t, scm, tracker, discardLogger(), metrics, 2, 0, false)
+		ctx := startAsyncOrchestrator(t, o)
+
+		rkey := ReactionKey(issueID, ReactionKindAutoMerge)
+		pending := newAutoMergePending(issueID, 110)
+		pending.CreatedAt = time.Now().UTC()
+		seedAutoMergeOnLoop(t, o, ctx, pending)
+
+		o.RefreshFunc()()
+		waittest.Receive(t, mergeEntered, "worker entered MergePR")
+
+		if outcome := o.runOnLoop(ctx, func(context.Context) {
+			delete(o.state.PendingReactions, rkey)
+			delete(o.state.ReactionAttempts, rkey)
+		}); outcome != loopRan {
+			t.Fatalf("runOnLoop(remove) = %v, want loopRan", outcome)
+		}
+
+		releaseOnce.Do(func() { close(mergeRelease) })
+
+		waittest.Until(t, func() error {
+			var inFlight, pendingExists, attemptExists bool
+			if outcome := o.runOnLoop(ctx, func(context.Context) {
+				_, inFlight = o.state.AutoMergeInFlight[issueID]
+				_, pendingExists = o.state.PendingReactions[rkey]
+				_, attemptExists = o.state.ReactionAttempts[rkey]
+			}); outcome != loopRan {
+				return fmt.Errorf("runOnLoop = %v", outcome)
+			}
+			if inFlight {
+				return fmt.Errorf("issue still in AutoMergeInFlight")
+			}
+			if pendingExists || attemptExists {
+				return fmt.Errorf("pendingExists=%v attemptExists=%v, want false, false", pendingExists, attemptExists)
+			}
+			return nil
+		})
+
+		if got := metrics.mergedCount(); got != 0 {
+			t.Fatalf("merged count = %d, want 0 for already-removed entry", got)
+		}
+	})
+
+	t.Run("replaced while MergePR in flight keeps replacement entry intact", func(t *testing.T) {
+		t.Parallel()
+
+		const issueID = "AM-REPLACED"
+		mergeEntered := make(chan struct{}, 1)
+		mergeRelease := make(chan struct{})
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(mergeRelease) }) })
+
+		scm := &controlledSCMAdapter{
+			getMergeabilityFn: func(_ context.Context, _ int, _, _ string) (domain.PRMergeStatus, error) {
+				return domain.PRMergeStatus{Mergeability: domain.MergeabilityClean, HeadSHA: "sha-rep"}, nil
+			},
+			getReviewDecisionFn: func(_ context.Context, _ int, _, _ string) (domain.ReviewDecision, error) {
+				return domain.ReviewDecisionApproved, nil
+			},
+			getCIStatusFn: func(_ context.Context, _ int, _, _ string) (string, error) {
+				return "success", nil
+			},
+			mergePRFn: func(ctx context.Context, prNumber int, _, _ string, _ domain.MergeStrategy, _, _, _ string) (domain.MergeResult, error) {
+				if prNumber == 111 {
+					mergeEntered <- struct{}{}
+					select {
+					case <-mergeRelease:
+						return domain.MergeResult{SHA: "sha-merged-111", Merged: true}, nil
+					case <-ctx.Done():
+						return domain.MergeResult{}, ctx.Err()
+					}
+				}
+				return domain.MergeResult{SHA: "sha-merged-112", Merged: true}, nil
+			},
+		}
+
+		metrics := newAsyncAutoMergeMetrics()
+		tracker := newAsyncAutoMergeTracker()
+		o := newAsyncAutoMergeOrchestrator(t, scm, tracker, discardLogger(), metrics, 2, 0, false)
+		ctx := startAsyncOrchestrator(t, o)
+
+		rkey := ReactionKey(issueID, ReactionKindAutoMerge)
+		oldPending := newAutoMergePending(issueID, 111)
+		oldPending.CreatedAt = time.Now().UTC()
+		seedAutoMergeOnLoop(t, o, ctx, oldPending)
+
+		o.RefreshFunc()()
+		waittest.Receive(t, mergeEntered, "worker entered MergePR for PR 111")
+
+		// Replace with a newer PR entry deferred in the future so it is not
+		// immediately dispatched before we inspect state.
+		replacement := newAutoMergePending(issueID, 112)
+		replacement.CreatedAt = time.Now().UTC()
+		replacement.PendingRetryAt = time.Now().UTC().Add(time.Hour)
+		if outcome := o.runOnLoop(ctx, func(context.Context) {
+			o.state.PendingReactions[rkey] = replacement
+			delete(o.state.ReactionAttempts, rkey)
+		}); outcome != loopRan {
+			t.Fatalf("runOnLoop(replace) = %v, want loopRan", outcome)
+		}
+
+		releaseOnce.Do(func() { close(mergeRelease) })
+
+		waittest.Until(t, func() error {
+			if got := metrics.mergedCount(); got != 1 {
+				return fmt.Errorf("merged count = %d, want 1", got)
+			}
+			var inFlight bool
+			var cur *PendingReaction
+			var attempts int
+			if outcome := o.runOnLoop(ctx, func(context.Context) {
+				_, inFlight = o.state.AutoMergeInFlight[issueID]
+				cur = o.state.PendingReactions[rkey]
+				attempts = o.state.ReactionAttempts[rkey]
+			}); outcome != loopRan {
+				return fmt.Errorf("runOnLoop = %v", outcome)
+			}
+			if inFlight {
+				return fmt.Errorf("issue still in AutoMergeInFlight")
+			}
+			if cur != replacement {
+				return fmt.Errorf("PendingReactions[%s] = %p, want replacement %p", rkey, cur, replacement)
+			}
+			if attempts != 0 {
+				return fmt.Errorf("ReactionAttempts[%s] = %d, want 0 for replacement", rkey, attempts)
+			}
+			return nil
+		})
+	})
+}
+
+// TestAsyncAutoMerge_ReviewGateDeniesUnreadBeforeBudgetEscalation proves
+// that an unread pending entry with spent ReactionAttempts is still
+// evaluated by ReviewGate and dropped cleanly when ReviewGate denies it,
+// rather than falsely escalating before classification.
+func TestAsyncAutoMerge_ReviewGateDeniesUnreadBeforeBudgetEscalation(t *testing.T) {
+	t.Parallel()
+
+	const issueID = "AM-GATE-DENY"
+	state := stateWithAutoMergePending(t, issueID, 113)
+	rkey := ReactionKey(issueID, ReactionKindAutoMerge)
+	state.PendingReactions[rkey].RuleName = "implement"
+	state.ReactionAttempts[rkey] = 5 // equals default MaxRetries (5)
+
+	metrics := newAutoMergeMetricsSpy()
+	scm := &controlledSCMAdapter{}
+	params := autoMergeParams(&reviewReconcileStore{}, scm, &reviewTrackerStub{})
+	params.ReviewGate = planReviewGate(gateConfig(), &labelTracker{labels: []string{"sortie-review:human"}}, allMet{})
+
+	reconcileAutoMerge(state, params, discardLogger(), context.Background(), metrics)
+	state.TrackerOpsWg.Wait()
+
+	if _, ok := state.PendingReactions[rkey]; ok {
+		t.Fatal("PendingReactions entry kept after ReviewGate denial; want dropped")
+	}
+	if _, ok := state.ReactionAttempts[rkey]; ok {
+		t.Fatal("ReactionAttempts kept after ReviewGate denial; want deleted")
+	}
+	if got := metrics.autoMerge["escalated"]; got != 0 {
+		t.Fatalf("escalated metric = %d, want 0 when ReviewGate denies", got)
+	}
+}

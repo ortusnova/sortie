@@ -63,6 +63,8 @@ const (
 	autoMergeOutcomeMissingHeadSHA
 	autoMergeOutcomeClickProofsErr
 	autoMergeOutcomeClickProofsMissing
+	autoMergeOutcomeHandoffDeferred
+	autoMergeOutcomeBudgetExhausted
 )
 
 // autoMergeWorkItem captures an immutable snapshot of one eligible
@@ -85,6 +87,8 @@ type autoMergeWorkItem struct {
 	ttl              time.Duration
 	opTimeout        time.Duration
 	applyOpTimeout   bool
+	deferHandoff     bool
+	budgetSpent      bool
 	entryLog         *slog.Logger
 }
 
@@ -217,12 +221,15 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 		}
 
 		// When ReviewGate is absent or has already classified whether
-		// this story is a UI story, enforce the watch window before
-		// launching any background I/O. When ReviewGate is set and the
-		// story kind is not yet known, the watch window is checked after
-		// ReviewGate classifies the story so UI stories are not dropped.
+		// this story is a UI story, enforce the watch window, open
+		// hand-off deferral, and count-based escalation cheaply on the
+		// event loop before spawning any worker. When ReviewGate is set
+		// and the story kind is unread, ReviewGate and the watch window
+		// run first so a denied or expired entry is dropped rather than
+		// escalated.
 		rkey := ReactionKey(pending.IssueID, ReactionKindAutoMerge)
-		if params.ReviewGate == nil || autoMergeData.story != storyUnread {
+		gatePendingClassification := params.ReviewGate != nil && autoMergeData.story == storyUnread
+		if !gatePendingClassification {
 			if ttl > 0 && !pending.escalationStands() && !watchesUIStory(pending) && now.Sub(pending.CreatedAt) > ttl {
 				delete(state.PendingReactions, key)
 				delete(state.ReactionAttempts, rkey)
@@ -239,7 +246,8 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 		}
 		retryEscalationSave(ctx, state, params.Store, pending, entryLog)
 
-		if open := openHandoffParts(state, pending.IssueID); len(open) > 0 && !pending.escalationStands() {
+		open := openHandoffParts(state, pending.IssueID)
+		if !gatePendingClassification && len(open) > 0 && !pending.escalationStands() {
 			pending.PendingRetryAt = now.Add(pollInterval)
 			requeueReaction(state, key, pending, waitHandoffParts)
 			entryLog.Debug("auto_merge deferred: a hand-off part is open",
@@ -254,11 +262,16 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 		// A ceiling of 0 means no bound, so it never counts the tries as spent.
 		spent := params.AutoMergeConfig.MaxRetries > 0 && turnCount >= params.AutoMergeConfig.MaxRetries
 		endLiftedBudgetEscalation(ctx, params.Store, pending, spent, entryLog)
-		if spent && !pending.escalationStands() {
+		if !gatePendingClassification && spent && !pending.escalationStands() {
 			delete(state.PendingReactions, key)
 			escalateAutoMergeFailure(state, params, pending, turnCount, EscalationTriggerBudget, "", autoMergeData, now, pollInterval, entryLog, ctx, metrics)
 			continue
 		}
+
+		pendingCopy := *pending
+		pendingCopy.LastCheck = nil
+		pendingCopy.Triage = nil
+		pendingCopy.IssueIdentity.Labels = slices.Clone(pending.IssueIdentity.Labels)
 
 		item := autoMergeWorkItem{
 			key:              key,
@@ -266,7 +279,7 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 			identifier:       pending.Identifier,
 			pending:          pending,
 			autoMergeData:    autoMergeData,
-			pendingCopy:      *pending,
+			pendingCopy:      pendingCopy,
 			dataCopy:         *autoMergeData,
 			escalationStands: pending.escalationStands(),
 			createdAt:        pending.CreatedAt,
@@ -275,6 +288,8 @@ func reconcileAutoMerge(state *State, params ReconcileParams, log *slog.Logger, 
 			ttl:              ttl,
 			opTimeout:        params.AutoMergeOpTimeout,
 			applyOpTimeout:   async || params.AutoMergeOpTimeout > 0,
+			deferHandoff:     len(open) > 0,
+			budgetSpent:      spent,
 			entryLog:         entryLog,
 		}
 
@@ -348,6 +363,9 @@ func startAsyncAutoMergePreflightRetry(ctx context.Context, state *State, params
 			if onApplied != nil {
 				onApplied()
 			}
+			// Release the semaphore slot before runOnLoop unblocks so the
+			// next event-loop tick cannot observe the slot still occupied.
+			releaseSlot()
 			applyNow := autoMergeNow(nowFn)
 			wake = hasDueAutoMergeWork(state, applyNow) ||
 				(state.AutoMergePreflightFailed && hasNonEscalatedAutoMergeEntry(state))
@@ -381,6 +399,11 @@ func startAsyncAutoMergeWorker(ctx context.Context, state *State, params Reconci
 		)
 		outcome := runOnLoop(ctx, func(loopCtx context.Context) {
 			proceed, wake = applyAutoMergePreconditions(loopCtx, state, params, item, res, metrics, true)
+			if !proceed {
+				// Release the slot on the event loop before returning so a
+				// concurrent tick immediately sees the freed worker slot.
+				releaseSlot()
+			}
 		})
 		if outcome != loopRan || !proceed {
 			releaseSlot()
@@ -406,6 +429,7 @@ func startAsyncAutoMergeWorker(ctx context.Context, state *State, params Reconci
 		wake = false
 		outcome = runOnLoop(ctx, func(loopCtx context.Context) {
 			wake = applyAutoMergeCallResult(loopCtx, state, params, item, res, mergeResult, mergeErr, metrics, true)
+			releaseSlot()
 		})
 		releaseSlot()
 		if outcome == loopRan && wake && onWake != nil {
@@ -448,6 +472,16 @@ func evalAutoMergePreconditions(ctx context.Context, item autoMergeWorkItem, par
 
 	if item.ttl > 0 && !item.escalationStands && dataCopy.story != storyUI && item.now.Sub(item.createdAt) > item.ttl {
 		res.outcome = autoMergeOutcomeTTLExpired
+		return res
+	}
+
+	if item.deferHandoff && !item.escalationStands {
+		res.outcome = autoMergeOutcomeHandoffDeferred
+		return res
+	}
+
+	if item.budgetSpent && !item.escalationStands {
+		res.outcome = autoMergeOutcomeBudgetExhausted
 		return res
 	}
 
@@ -770,6 +804,32 @@ func applyAutoMergePreconditions(
 				slog.String("head_sha", res.mergeStatus.HeadSHA),
 				slog.String("record", res.missingRecord),
 			)
+
+		case autoMergeOutcomeHandoffDeferred:
+			if open := openHandoffParts(state, item.issueID); len(open) > 0 && !item.pending.escalationStands() {
+				item.pending.PendingRetryAt = now.Add(item.pollInterval)
+				requeueReaction(state, item.key, item.pending, waitHandoffParts)
+				item.entryLog.Debug("auto_merge deferred: a hand-off part is open",
+					slog.Int("pr_number", item.autoMergeData.PRNumber),
+					slog.String("handoff_part", open[0].ID),
+					slog.Int("open_parts", len(open)),
+				)
+			} else {
+				item.pending.PendingRetryAt = time.Time{}
+				requeueReaction(state, item.key, item.pending, "")
+			}
+
+		case autoMergeOutcomeBudgetExhausted:
+			turnCount := state.ReactionAttempts[rkey]
+			spent := params.AutoMergeConfig.MaxRetries > 0 && turnCount >= params.AutoMergeConfig.MaxRetries
+			endLiftedBudgetEscalation(ctx, params.Store, item.pending, spent, item.entryLog)
+			if spent && !item.pending.escalationStands() {
+				delete(state.PendingReactions, item.key)
+				escalateAutoMergeFailure(state, params, item.pending, turnCount, EscalationTriggerBudget, "", item.autoMergeData, now, item.pollInterval, item.entryLog, ctx, metrics)
+			} else {
+				item.pending.PendingRetryAt = time.Time{}
+				requeueReaction(state, item.key, item.pending, "")
+			}
 		}
 
 		notify()
@@ -863,9 +923,9 @@ func applyAutoMergeCallResult(
 
 	if mergeErr != nil {
 		// If the pending entry was already removed or replaced while
-		// MergePR was in flight and the PR did not merge, do not
-		// re-insert the stale entry or leave an orphan attempt counter.
-		if !stillPending && !isAlreadyMergedError(mergeErr) {
+		// MergePR was in flight, do not mutate attempt counters,
+		// re-insert a stale entry, or delete a replacement entry.
+		if !stillPending {
 			item.entryLog.Debug("auto_merge entry removed while merge was in flight, discarding error",
 				slog.Int("pr_number", item.autoMergeData.PRNumber),
 				slog.Any("error", mergeErr),
@@ -877,9 +937,7 @@ func applyAutoMergeCallResult(
 		state.ReactionAttempts[rkey]++
 		recordReactionActivity(ctx, params.Store, item.issueID, item.pending.StageLineage,
 			persistence.ReactionActivityAction, []string{ReactionKindAutoMerge}, now, item.entryLog)
-		if stillPending {
-			delete(state.PendingReactions, item.key)
-		}
+		delete(state.PendingReactions, item.key)
 
 		merged := handleMergeError(state, params, item.key, item.pending, item.autoMergeData, res.fingerprint, mergeErr, now, item.pollInterval, item.entryLog, ctx, metrics)
 		if merged && async {
@@ -889,9 +947,11 @@ func applyAutoMergeCallResult(
 		return async && (merged || hasDueAutoMergeWork(state, now))
 	}
 
-	state.ReactionAttempts[rkey]++
-	recordReactionActivity(ctx, params.Store, item.issueID, item.pending.StageLineage,
-		persistence.ReactionActivityAction, []string{ReactionKindAutoMerge}, now, item.entryLog)
+	if stillPending {
+		state.ReactionAttempts[rkey]++
+		recordReactionActivity(ctx, params.Store, item.issueID, item.pending.StageLineage,
+			persistence.ReactionActivityAction, []string{ReactionKindAutoMerge}, now, item.entryLog)
+	}
 
 	// MarkReactionDispatched runs only on a successful merge so the
 	// fingerprint dedup branch above does not short-circuit a retry
@@ -917,7 +977,7 @@ func applyAutoMergeCallResult(
 		nudgeMergeCompletion(state, item.issueID, now)
 	}
 	notify()
-	return async
+	return async && (stillPending || hasDueAutoMergeWork(state, now))
 }
 
 // applyAutoMergePreflightRetryResult updates state.AutoMergePreflightFailed
@@ -1037,16 +1097,6 @@ func hasNonEscalatedAutoMergeEntry(state *State) bool {
 	return false
 }
 
-// isAlreadyMergedError reports whether err is an ErrSCMConflict carrying
-// the already-merged idempotency marker.
-func isAlreadyMergedError(err error) bool {
-	var scmErr *domain.SCMError
-	if !errors.As(err, &scmErr) {
-		return false
-	}
-	return scmErr.Kind == domain.ErrSCMConflict && strings.Contains(strings.ToLower(scmErr.Message), "already merged")
-}
-
 // applyAutoMergeBackoff applies exponential-backoff delay and requeues the
 // pending entry with the backoff reason on a transient failure.
 // Returns the chosen delay so the caller can populate the structured
@@ -1097,8 +1147,11 @@ func buildAutoMergeFingerprint(headSHA string, decision domain.ReviewDecision) s
 // merge-kind state for this issue is touched; CI and review entries
 // for the same issue are preserved.
 func postAutoMergeSuccess(state *State, params ReconcileParams, pending *PendingReaction, autoMergeData *AutoMergeReactionData, mergeResult domain.MergeResult, log *slog.Logger, ctx context.Context) {
-	delete(state.PendingReactions, ReactionKey(pending.IssueID, ReactionKindAutoMerge))
-	delete(state.ClickProofsAsked, pending.IssueID)
+	rkey := ReactionKey(pending.IssueID, ReactionKindAutoMerge)
+	if cur, exists := state.PendingReactions[rkey]; !exists || cur == pending {
+		delete(state.PendingReactions, rkey)
+		delete(state.ClickProofsAsked, pending.IssueID)
+	}
 
 	if params.AutoMergeConfig.DeleteBranch {
 		owner := autoMergeData.Owner
