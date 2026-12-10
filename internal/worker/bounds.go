@@ -1,7 +1,6 @@
 package worker
 
 import (
-	"fmt"
 	"math"
 )
 
@@ -25,11 +24,11 @@ func (b Bound) Valid() bool { return b.Min >= 0 && b.Max >= b.Min }
 func (b Bound) Err() error {
 	switch {
 	case b.Min < 0 || b.Max < 0:
-		return fmt.Errorf("must not be negative, got {min: %g, max: %g}", b.Min, b.Max)
+		return errf("must not be negative, got {min: %g, max: %g}", b.Min, b.Max)
 	case math.IsNaN(b.Min) || math.IsNaN(b.Max) || math.IsInf(b.Min, 0) || math.IsInf(b.Max, 0):
-		return fmt.Errorf("must be finite, got {min: %g, max: %g}", b.Min, b.Max)
+		return errf("must be finite, got {min: %g, max: %g}", b.Min, b.Max)
 	case b.Max < b.Min:
-		return fmt.Errorf("max must not be below min, got {min: %g, max: %g}", b.Min, b.Max)
+		return errf("max must not be below min, got {min: %g, max: %g}", b.Min, b.Max)
 	}
 	return nil
 }

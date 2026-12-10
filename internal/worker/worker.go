@@ -134,6 +134,26 @@ func (d Declaration) has(c string) bool {
 	return c == d.OS || c == d.Arch || slices.Contains(d.Backends, c) || slices.Contains(d.Capabilities, c)
 }
 
+// satisfies reports whether the declaration meets capability predicate
+// c, and nothing for does not. Besides what [Declaration.has] admits, the
+// GPU predicates read the declared GPU: "gpu_vram_gib:<n>" wants at least
+// n GiB of VRAM, and "gpu_arch:<a>" wants that architecture. Both imply a
+// GPU. A predicate's value is its text after the first colon.
+func (d Declaration) satisfies(c string) bool {
+	kind, value, ok := strings.Cut(c, ":")
+	if !ok {
+		return d.has(c)
+	}
+	switch kind {
+	case "gpu_vram_gib":
+		n, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+		return d.GPU != "" && err == nil && d.GPUVRAMGiB >= n
+	case "gpu_arch":
+		return d.GPU != "" && d.GPUArch == strings.TrimSpace(value)
+	}
+	return d.has(c)
+}
+
 // open reports whether the declaration's pressure gate is open. A worker
 // that sends no pressure fields has one, and a worker whose check-in left
 // it unset is open: only an explicit false, or a pressure reading or
@@ -187,15 +207,37 @@ func (d Declaration) spare(r Requires) int {
 		caps = append(caps, "nested")
 	}
 	if d.GPU != "" {
-		caps = append(caps, "gpu")
+		caps = append(caps, "gpu", "gpu_vram_gib", "gpu_arch")
 	}
 	n := 0
 	for _, c := range caps {
-		if !slices.Contains(r.Capabilities, c) {
+		if !r.wants(c) {
 			n++
 		}
 	}
 	return n
+}
+
+// familyOf returns the predicate family of a capability: its name before
+// the first colon, or the whole of a name without one.
+func familyOf(c string) string {
+	kind, _, _ := strings.Cut(c, ":")
+	return kind
+}
+
+// wants reports whether r requires capability c, or a predicate of its
+// family, where a family is the name before a colon: a job that wants
+// "gpu_vram_gib:24" wants a worker's "gpu_vram_gib", and one that wants
+// "gpu" wants a worker's "gpu".
+func (r Requires) wants(c string) bool {
+	if slices.Contains(r.Capabilities, c) {
+		return true
+	}
+	family := familyOf(c)
+	if family != c {
+		return false
+	}
+	return slices.ContainsFunc(r.Capabilities, func(k string) bool { return familyOf(k) == family })
 }
 
 // Capacity is what the matcher counts a worker as having free now: the
@@ -210,14 +252,77 @@ type Capacity struct {
 
 // Worker is a checked-in worker.
 type Worker struct {
-	ID          string      `json:"id"`
-	Declaration Declaration `json:"declaration"`
-	LastCheckIn time.Time   `json:"last_check_in"`
-	Available   Capacity    `json:"available"`
+	ID          string         `json:"id"`
+	Declaration Declaration    `json:"declaration"`
+	LastCheckIn time.Time      `json:"last_check_in"`
+	Available   Capacity       `json:"available"`
+	Pressure    PressureView   `json:"pressure"`
+	Runs        []RunTelemetry `json:"runs"`
 	// Gone reports that the worker has not checked in for more than
 	// [GoneHeartbeats] heartbeat intervals. A gone worker takes no new
 	// job until it checks in again; the jobs it holds keep their leases.
 	Gone bool `json:"gone"`
+}
+
+// PressureView is a worker's live pressure and admission gate as the
+// state API shows it, and what its machines last used.
+type PressureView struct {
+	// Listeners reports whether the worker sent a pressure reading.
+	Listeners bool `json:"listeners"`
+	// CPU, Mem and IO are the Pressure Sharing Index in percent, each
+	// zero when the worker sent none.
+	CPU float64 `json:"cpu"`
+	Mem float64 `json:"mem"`
+	IO  float64 `json:"io"`
+	// Score is the sum of the three, what a placement ranks by.
+	Score float64 `json:"score"`
+	// GateOpen reports whether the worker admits new work.
+	GateOpen bool `json:"gate_open"`
+	// DeferralReason is why a worker with a closed gate defers, such as
+	// "psi_mem".
+	DeferralReason string `json:"deferral_reason,omitempty"`
+}
+
+// pressureView returns w's live pressure and gate.
+func (w *Worker) pressureView() PressureView {
+	v := PressureView{Listeners: w.Declaration.Pressure != nil, GateOpen: w.Declaration.open(),
+		DeferralReason: w.Declaration.DeferralReason, Score: w.Declaration.pressureScore()}
+	if p := w.Declaration.Pressure; p != nil {
+		v.CPU, v.Mem, v.IO = p.CPU, p.Mem, p.IO
+	}
+	return v
+}
+
+// RunTelemetry is one job a worker holds, its grant and peak as far as
+// Sortie knows them.
+type RunTelemetry struct {
+	Job     string `json:"job"`
+	Attempt int    `json:"attempt"`
+	Grant
+	// Requested is the job's resource bounds.
+	Requested Axes `json:"requested"`
+	// Peak is what the machine used, once it reported; nil before.
+	Peak *Peak `json:"peak,omitempty"`
+}
+
+// runTelemetry returns what w holds, ordered by job.
+func (m *Matcher) runTelemetry(w *Worker) []RunTelemetry {
+	out := []RunTelemetry{}
+	for id, g := range m.charged {
+		if g.Worker != w.ID {
+			continue
+		}
+		rt := RunTelemetry{Job: id, Grant: g.Grant}
+		if j, ok := m.leased[id]; ok {
+			rt.Attempt, rt.Requested = j.Attempt, j.Requires.bounds()
+		}
+		if h, ok := m.handoff[id]; ok {
+			rt.Peak = h.Peak
+		}
+		out = append(out, rt)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Job < out[j].Job })
+	return out
 }
 
 // GoneHeartbeats is how many heartbeat intervals may pass without a
@@ -240,14 +345,15 @@ type Requires struct {
 	DiskGiB float64 `json:"disk_gib"`
 	// Bounds are the axes as bounds; nil when every axis is flat, which
 	// is the form a requirement built before bounds existed has.
-	Bounds *Axes `json:"bounds,omitempty"`
+	Bounds *Axes `json:"-"`
 }
 
 // WithBounds returns r with its resource axes set to axes, keeping its
-// capabilities. A bound that is no bound is refused.
+// capabilities. A bound that is no bound is refused, and r is returned
+// unchanged.
 func (r Requires) WithBounds(axes Axes) (Requires, error) {
-	for _, b := range []Bound{axes.CPU, axes.MemGiB, axes.DiskGiB} {
-		if err := b.Err(); err != nil {
+	for _, v := range []Bound{axes.CPU, axes.MemGiB, axes.DiskGiB} {
+		if err := v.Err(); err != nil {
 			return r, err
 		}
 	}
@@ -259,8 +365,13 @@ func (r Requires) WithBounds(axes Axes) (Requires, error) {
 // needsScarce reports whether j requires nested virtualization, a GPU or
 // KVM, the capabilities a placement preserves.
 func (r Requires) needsScarce() bool {
-	return slices.Contains(r.Capabilities, "nested") || slices.Contains(r.Capabilities, "gpu") ||
-		slices.Contains(r.Capabilities, "kvm")
+	if slices.Contains(r.Capabilities, "nested") || slices.Contains(r.Capabilities, "kvm") {
+		return true
+	}
+	return slices.ContainsFunc(r.Capabilities, func(c string) bool {
+		kind, _, _ := strings.Cut(c, ":")
+		return kind == "gpu" || kind == "gpu_vram_gib" || kind == "gpu_arch"
+	})
 }
 
 // Issue names the issue a job runs.
@@ -671,6 +782,13 @@ type Matcher struct {
 	// granted holds, per submitted job until it ends, the channel its
 	// worker's ID arrives on when it is leased.
 	granted map[string]chan string
+	// charged holds, per leased job until it ends, what the worker that
+	// took it was charged on its resource axes, so a stopped or deleted
+	// machine hands back its grant rather than the requirement's minimum.
+	charged map[string]*chargedGrant
+	// handoff holds, per job that ended, the metadata its last attempt
+	// left for the job's next host.
+	handoff map[string]Handoff
 	// steps holds the step each leased job last reported.
 	steps map[string]Step
 	// gone holds, per job, its last attempt a worker held that ended,
@@ -697,6 +815,46 @@ type endedAttempt struct {
 	reason  string
 }
 
+// chargedGrant is what a worker was charged for a leased job: the
+// placement's grant and the worker that took it.
+type chargedGrant struct {
+	Grant
+	Worker string
+}
+
+// Handoff is what an attempt that ended leaves the job's next host: the
+// grant it ran under, the peak it reached, and, for a job its worker
+// yielded under pressure, why and the snapshot it resumes from. A
+// requeue reads it so the next attempt starts from where this one was
+// without crowding out the host it lands on.
+type Handoff struct {
+	Job     string `json:"job"`
+	Attempt int    `json:"attempt"`
+	// Allocated is the grant the placement charged for the attempt.
+	Allocated Grant `json:"allocated"`
+	// Peak is what the attempt's machine used at its height; nil when
+	// the worker did not say.
+	Peak *Peak `json:"peak,omitempty"`
+	// Yielded reports that the worker gave the attempt up under
+	// pressure rather than finishing it.
+	Yielded bool `json:"yielded"`
+	// YieldReason is why it did, such as "psi_mem".
+	YieldReason string `json:"yield_reason,omitempty"`
+	// ResumeSnapshotRef is the snapshot the next attempt resumes from.
+	ResumeSnapshotRef string `json:"resume_snapshot_ref,omitempty"`
+	// At is when the attempt ended.
+	At time.Time `json:"at"`
+}
+
+// Handoff returns what jobID's last ended attempt left for its next host,
+// and whether it ended at all.
+func (m *Matcher) Handoff(jobID string) (Handoff, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	h, ok := m.handoff[jobID]
+	return h, ok
+}
+
 // NewMatcher returns a matcher using leaser, clock now and token issuer
 // tokens; a nil tokens selects [NoTokens].
 func NewMatcher(leaser Leaser, now func() time.Time, tokens Tokens) *Matcher {
@@ -706,7 +864,7 @@ func NewMatcher(leaser Leaser, now func() time.Time, tokens Tokens) *Matcher {
 	return &Matcher{leaser: leaser, now: now, tokens: tokens,
 		workers: map[string]*Worker{}, leased: map[string]Job{}, ends: map[string]chan Outcome{},
 		granted: map[string]chan string{}, steps: map[string]Step{}, endedJobs: map[string]endedAttempt{},
-		refused: map[string]RefusedWorker{}}
+		charged: map[string]*chargedGrant{}, handoff: map[string]Handoff{}, refused: map[string]RefusedWorker{}}
 }
 
 // Recovering marks the matcher as restarted: until [Matcher.Recovered],
@@ -748,6 +906,8 @@ func (m *Matcher) workersLocked() []Worker {
 	for _, w := range m.workers {
 		c := *w
 		c.Gone = m.gone(w)
+		c.Pressure = w.pressureView()
+		c.Runs = m.runTelemetry(w)
 		out = append(out, c)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
@@ -838,15 +998,15 @@ func (w *Worker) take(g Grant) {
 // release returns what a job's machine in state machine no longer
 // holds: a stopped machine keeps its disk, a deleted one nothing, and a
 // running one everything.
-func (w *Worker) release(r Requires, machine Machine) {
+func (w *Worker) release(g Grant, machine Machine) {
 	if machine == MachineRunning {
 		return
 	}
 	w.Available.RunSlots++
-	w.Available.CPU += r.CPU
-	w.Available.MemGiB += r.MemGiB
+	w.Available.CPU += g.CPU
+	w.Available.MemGiB += g.MemGiB
 	if machine == MachineDeleted {
-		w.Available.DiskGiB += r.DiskGiB
+		w.Available.DiskGiB += g.DiskGiB
 	}
 }
 
@@ -857,29 +1017,37 @@ func (w *Worker) release(r Requires, machine Machine) {
 // own minimum. A worker's free resources never outweigh a capability it
 // lacks.
 func misfits(w *Worker, j Job) []string {
+	capability, gate, slots, axes := misfitKinds(w, j)
+	return slices.Concat(capability, gate, slots, axes)
+}
+
+// misfitKinds is [misfits] by kind, so a log can count each typed reason
+// on its own: the capabilities the worker lacks, its closed gate, its
+// used run slots, and each resource axis under its minimum.
+func misfitKinds(w *Worker, j Job) (capability, gate, slots, axes []string) {
 	if w.Gone {
-		return []string{"no check-in since " + w.LastCheckIn.UTC().Format(time.RFC3339)}
+		return []string{"no check-in since " + w.LastCheckIn.UTC().Format(time.RFC3339)}, nil, nil, nil
 	}
-	out := lacks(w.Declaration, j.Requires.Capabilities)
+	capability = lacks(w.Declaration, j.Requires.Capabilities)
 	if !w.Declaration.open() {
 		reason := "pressure_gate_closed"
 		if w.Declaration.DeferralReason != "" {
 			reason += " (" + w.Declaration.DeferralReason + ")"
 		}
-		out = append(out, "deferring work: "+reason)
+		gate = []string{"deferring work: " + reason}
 	}
 	if w.Available.RunSlots < 1 {
-		out = append(out, fmt.Sprintf("all %d run slots in use", w.Declaration.RunSlots))
+		slots = []string{fmt.Sprintf("all %d run slots in use", w.Declaration.RunSlots)}
 	}
-	a, axes := w.Available, j.Requires.bounds()
-	if a.CPU < axes.CPU.Min {
-		out = append(out, fmt.Sprintf("%g of %g CPUs free", hundredths(a.CPU), axes.CPU.Min))
-	} else if a.MemGiB < axes.MemGiB.Min {
-		out = append(out, fmt.Sprintf("%g of %g GiB memory free", hundredths(a.MemGiB), axes.MemGiB.Min))
-	} else if a.DiskGiB < axes.DiskGiB.Min {
-		out = append(out, fmt.Sprintf("%g of %g GiB disk free", hundredths(a.DiskGiB), axes.DiskGiB.Min))
+	a, b := w.Available, j.Requires.bounds()
+	if a.CPU < b.CPU.Min {
+		axes = append(axes, fmt.Sprintf("%g of %g CPUs free", hundredths(a.CPU), b.CPU.Min))
+	} else if a.MemGiB < b.MemGiB.Min {
+		axes = append(axes, fmt.Sprintf("%g of %g GiB memory free", hundredths(a.MemGiB), b.MemGiB.Min))
+	} else if a.DiskGiB < b.DiskGiB.Min {
+		axes = append(axes, fmt.Sprintf("%g of %g GiB disk free", hundredths(a.DiskGiB), b.DiskGiB.Min))
 	}
-	return out
+	return capability, gate, slots, axes
 }
 
 // hundredths rounds what is free to hundredths, as a worker declares it:
@@ -899,16 +1067,20 @@ func capable(w *Worker, j Job) bool {
 func lacks(d Declaration, caps []string) []string {
 	var out []string
 	for _, c := range caps {
-		if d.has(c) {
+		if d.satisfies(c) {
 			continue
 		}
-		switch c {
-		case "nested":
+		switch {
+		case c == "nested":
 			out = append(out, "no nested virtualization")
-		case "kvm":
+		case c == "kvm":
 			out = append(out, "no KVM")
-		case "gpu":
+		case c == "gpu":
 			out = append(out, "no GPU")
+		case strings.HasPrefix(c, "gpu_vram_gib:"):
+			out = append(out, "no GPU of "+strings.TrimPrefix(c, "gpu_vram_gib:")+" GiB VRAM")
+		case strings.HasPrefix(c, "gpu_arch:"):
+			out = append(out, "no GPU of architecture "+strings.TrimPrefix(c, "gpu_arch:"))
 		default:
 			out = append(out, "lacks capability "+c)
 		}
@@ -935,6 +1107,13 @@ func lacks(d Declaration, caps []string) []string {
 // GPU workstation to the jobs that need it, and a pressured host to a
 // calmer one.
 func place(workers []Worker, jobs []Job, poller string) []int {
+	where, _ := placing(workers, jobs, poller)
+	return where
+}
+
+// placing is [place], also returning per job what the worker it went to
+// was charged, a zero grant for a job that waits.
+func placing(workers []Worker, jobs []Job, poller string) ([]int, []Grant) {
 	capableOf := make([]int, len(jobs))
 	order := make([]int, len(jobs))
 	for k, j := range jobs {
@@ -947,6 +1126,7 @@ func place(workers []Worker, jobs []Job, poller string) []int {
 	}
 	sort.SliceStable(order, func(a, b int) bool { return capableOf[order[a]] < capableOf[order[b]] })
 	where := make([]int, len(jobs))
+	grants := make([]Grant, len(jobs))
 	for _, k := range order {
 		best, bestScore := -1, candidate{}
 		for i := range workers {
@@ -959,10 +1139,11 @@ func place(workers []Worker, jobs []Job, poller string) []int {
 		}
 		where[k] = best
 		if best >= 0 {
-			workers[best].take(jobs[k].Requires.bounds().grant(workers[best].Available))
+			grants[k] = jobs[k].Requires.bounds().grant(workers[best].Available)
+			workers[best].take(grants[k])
 		}
 	}
-	return where
+	return where, grants
 }
 
 // candidate is a worker's phase 2 score for one job: lower is better on
@@ -1001,6 +1182,15 @@ func score(w *Worker, j Job) candidate {
 		c.scarce = w.Declaration.scarceItem()
 	}
 	return c
+}
+
+// charge records what worker w is charged for leased job id: the
+// placement's grant of its requirement's axes against what w had free.
+func (m *Matcher) chargeLocked(w *Worker, id string, r Requires) {
+	axes := r.bounds()
+	grant := axes.grant(w.Available)
+	m.charged[id] = &chargedGrant{Grant: grant, Worker: w.ID}
+	w.take(grant)
 }
 
 // Poll offers the worker the first queued job that [place] gives it,
@@ -1046,7 +1236,7 @@ func (m *Matcher) Poll(workerID string) (Offer, bool, error) {
 			// the queue above; endLocked drops the channel.
 			ch <- workerID
 		}
-		w.take(j.Requires.bounds().grant(w.Available))
+		m.chargeLocked(w, j.ID, j.Requires)
 		flows := make(map[string]FlowAccess, len(j.Flows))
 		for name, u := range j.Flows {
 			flows[name] = FlowAccess{URL: u, Token: toks[name]}
@@ -1233,19 +1423,42 @@ func (m *Matcher) Report(workerID, jobID string, attempt int, out Outcome) error
 	delete(m.steps, jobID)
 	m.tokens.Void(jobID)
 	if w := m.workers[workerID]; w != nil {
-		w.release(j.Requires, out.Machine)
+		w.release(m.chargedOf(jobID, j), out.Machine)
 	}
 	m.endedJobs[jobID] = endedAttempt{attempt: attempt, reason: fmt.Sprintf("worker %s reported attempt %d of job %s", workerID, attempt, jobID)}
-	logReport(j, workerID, out)
+	h := m.handoffOf(j, jobID, attempt, out)
+	delete(m.charged, jobID)
+	m.handoff[jobID] = h
+	logReport(j, workerID, h, out)
 	m.endLocked(jobID, out)
 	return nil
 }
 
-// logReport logs how a reported attempt ended with what it was granted
-// and what its machine peaked at, under the field names a log pipeline
-// indexes, and a worker's yield with why and from which snapshot the job
-// resumes.
-func logReport(j Job, workerID string, out Outcome) {
+// chargedOf returns what jobID's worker was charged, or the job's
+// requirement's minimum where nothing recorded a grant.
+func (m *Matcher) chargedOf(jobID string, j Job) Grant {
+	if g, ok := m.charged[jobID]; ok {
+		return g.Grant
+	}
+	return j.Requires.bounds().grant(Capacity{})
+}
+
+// handoffOf is what an attempt that ended leaves the job's next host.
+func (m *Matcher) handoffOf(j Job, jobID string, attempt int, out Outcome) Handoff {
+	h := Handoff{Job: jobID, Attempt: attempt, Allocated: m.chargedOf(jobID, j), Peak: out.Peak,
+		Yielded: out.Yielded, YieldReason: out.YieldReason, ResumeSnapshotRef: out.ResumeSnapshotRef, At: m.now().UTC()}
+	// A report that sends no grant is granted what Sortie charged.
+	if out.Allocated != nil && (h.Allocated == Grant{}) {
+		h.Allocated = *out.Allocated
+	}
+	return h
+}
+
+// logReport logs how a reported attempt ended with the bounds it asked
+// for, what it was granted and what its machine peaked at, under the
+// field names a log pipeline indexes, and a worker's yield with why and
+// from which snapshot the job resumes.
+func logReport(j Job, workerID string, h Handoff, out Outcome) {
 	attrs := []slog.Attr{
 		slog.String("job", j.ID), slog.Int("attempt", j.Attempt), slog.String("worker", workerID),
 		slog.Bool("succeeded", out.Succeeded), slog.String("machine", string(out.Machine)),
@@ -1257,6 +1470,8 @@ func logReport(j Job, workerID string, out Outcome) {
 	attrs = append(attrs, slog.Float64("requested_cpu_min", b.CPU.Min), slog.Float64("requested_cpu_max", b.CPU.Max),
 		slog.Float64("requested_mem_gib_min", b.MemGiB.Min), slog.Float64("requested_mem_gib_max", b.MemGiB.Max),
 		slog.Float64("requested_disk_gib_min", b.DiskGiB.Min), slog.Float64("requested_disk_gib_max", b.DiskGiB.Max))
+	attrs = append(attrs, slog.Float64("allocated_cpu", h.Allocated.CPU), slog.Float64("allocated_mem_gib", h.Allocated.MemGiB),
+		slog.Float64("allocated_disk_gib", h.Allocated.DiskGiB))
 	attrs = append(attrs, out.peakAttrs()...)
 	if out.Yielded {
 		slog.LogAttrs(context.Background(), slog.LevelWarn, "worker yielded its job under pressure", attrs...)
@@ -1287,7 +1502,7 @@ func (m *Matcher) Cancel(jobID string) {
 			}
 			_ = m.leaser.Release(jobID, ls.WorkerID)
 			if w := m.workers[ls.WorkerID]; w != nil {
-				w.release(j.Requires, MachineStopped)
+				w.release(m.chargedOf(jobID, j), MachineStopped)
 			}
 		}
 		delete(m.leased, jobID)
@@ -1295,6 +1510,7 @@ func (m *Matcher) Cancel(jobID string) {
 		m.tokens.Void(jobID)
 		m.endedJobs[jobID] = endedAttempt{attempt: j.Attempt, reason: fmt.Sprintf("Sortie withdrew attempt %d of job %s", j.Attempt, jobID)}
 	}
+	delete(m.charged, jobID)
 	m.endLocked(jobID, Outcome{Cancelled: true, Reason: "job withdrawn"})
 }
 
@@ -1314,8 +1530,9 @@ func (m *Matcher) ExpireLeases() []string {
 		delete(m.steps, ls.JobID)
 		m.tokens.Void(ls.JobID)
 		if w := m.workers[ls.WorkerID]; w != nil {
-			w.release(j.Requires, MachineStopped)
+			w.release(m.chargedOf(ls.JobID, j), MachineStopped)
 		}
+		delete(m.charged, ls.JobID)
 		reason := fmt.Sprintf("lease held by worker %s expired", ls.WorkerID)
 		m.endedJobs[ls.JobID] = endedAttempt{attempt: j.Attempt, reason: fmt.Sprintf("the %s on attempt %d of job %s", reason, j.Attempt, ls.JobID)}
 		m.endLocked(ls.JobID, Outcome{Expired: true, Machine: MachineStopped, Reason: reason})
@@ -1330,10 +1547,10 @@ func (m *Matcher) Snapshot() State {
 	defer m.mu.Unlock()
 	s := State{Workers: m.workersLocked(), Queue: []Queued{}, Leases: []LeaseView{}, RefusedWorkers: m.refusedLocked()}
 	for _, j := range m.pending {
-		w := waiting(j, s.Workers)
+		w, reasons := waitingReasons(j, s.Workers)
 		s.Queue = append(s.Queue, Queued{Job: j, QueuedAt: j.QueuedAt, Waiting: w})
 		if len(w) > 0 && !slices.Contains(w, waitingForPoll) {
-			logWaiting(j, s.Workers, w)
+			logWaiting(j, s.Workers, w, reasons)
 		}
 	}
 	for _, ls := range m.leaser.Leases() {
@@ -1352,30 +1569,97 @@ const waitingForPoll = "waiting for a worker to poll"
 // waiting says why j waits: per worker, what its phase 1 refuses the job
 // for.
 func waiting(j Job, workers []Worker) []string {
+	out, _ := waitingReasons(j, workers)
+	return out
+}
+
+// waitingReasons is [waiting] with each refusal's typed reasons, so a log
+// can count them by kind: a missing capability, a closed pressure gate,
+// a used run slot, or an axis under its minimum.
+func waitingReasons(j Job, workers []Worker) ([]string, []string) {
 	if len(workers) == 0 {
-		return []string{"no worker has checked in"}
+		return []string{"no worker has checked in"}, nil
 	}
-	var out []string
+	var out, reasons []string
 	for i := range workers {
-		if why := misfits(&workers[i], j); len(why) > 0 {
-			out = append(out, fmt.Sprintf("worker %s: %s", workers[i].ID, strings.Join(why, ", ")))
+		capability, gate, slots, axes := misfitKinds(&workers[i], j)
+		why := slices.Concat(capability, gate, slots, axes)
+		if len(why) == 0 {
+			continue
 		}
+		out = append(out, fmt.Sprintf("worker %s: %s", workers[i].ID, strings.Join(why, ", ")))
+		reasons = append(reasons, refusalReasons(&workers[i], j, capability, gate, slots, axes)...)
 	}
 	if len(out) == 0 {
 		out = []string{waitingForPoll}
 	}
+	return out, reasons
+}
+
+// refusalReasons names what phase 1 refused j to w for, each a typed
+// reason a log counts and a calibration folds: "capability:<c>" for a
+// capability predicate w lacks, "psi_gate" for a closed gate, with the
+// worker's own reason as "deferral:<r>", "run_slots" for none free, and
+// "cpu_min", "mem_min" or "disk_min" for each axis under its minimum.
+func refusalReasons(w *Worker, j Job, capability, gate, slots, axes []string) []string {
+	var out []string
+	for _, why := range capability {
+		out = append(out, "capability:"+predicateOf(why))
+	}
+	if len(gate) > 0 {
+		if r := w.Declaration.DeferralReason; r != "" {
+			out = append(out, "deferral:"+r)
+		}
+		out = append(out, "psi_gate")
+	}
+	if len(slots) > 0 {
+		out = append(out, "run_slots")
+	}
+	if len(axes) > 0 {
+		b := j.Requires.bounds()
+		for _, axis := range []struct {
+			name string
+			free float64
+			min  float64
+		}{{"cpu", w.Available.CPU, b.CPU.Min}, {"mem", w.Available.MemGiB, b.MemGiB.Min}, {"disk", w.Available.DiskGiB, b.DiskGiB.Min}} {
+			if axis.free < axis.min {
+				out = append(out, axis.name+"_min")
+			}
+		}
+	}
 	return out
+}
+
+// predicateOf returns the capability predicate a refusal of lacks names.
+func predicateOf(why string) string {
+	switch {
+	case why == "no nested virtualization":
+		return "nested"
+	case why == "no KVM":
+		return "kvm"
+	case why == "no GPU":
+		return "gpu"
+	case strings.HasPrefix(why, "no GPU of ") && strings.HasSuffix(why, " GiB VRAM"):
+		return "gpu_vram_gib:" + strings.TrimSuffix(strings.TrimPrefix(why, "no GPU of "), " GiB VRAM")
+	case strings.HasPrefix(why, "no GPU of architecture "):
+		return "gpu_arch:" + strings.TrimPrefix(why, "no GPU of architecture ")
+	}
+	return strings.TrimPrefix(why, "lacks capability ")
 }
 
 // logWaiting logs why a placed-none job waits as structured fields a log
 // pipeline can count by reason: the job and its minimum on each axis, its
-// waiting, and what each worker that refused it said of its pressure.
-func logWaiting(j Job, workers []Worker, why []string) {
+// waiting, its typed refusal reasons, and what each worker that refused
+// it said of its pressure.
+func logWaiting(j Job, workers []Worker, why, reasons []string) {
 	b := j.Requires.bounds()
 	attrs := []slog.Attr{
 		slog.String("job", j.ID), slog.Int("attempt", j.Attempt),
 		slog.Float64("cpu_min", b.CPU.Min), slog.Float64("mem_gib_min", b.MemGiB.Min), slog.Float64("disk_gib_min", b.DiskGiB.Min),
 		slog.Any("waiting", why),
+	}
+	if len(reasons) > 0 {
+		attrs = append(attrs, slog.Any("reasons", reasons))
 	}
 	for i := range workers {
 		if len(misfits(&workers[i], j)) == 0 {

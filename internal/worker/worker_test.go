@@ -294,7 +294,7 @@ func TestAnOffer(t *testing.T) {
 	offer, raw := decodeOffer(t, a.post("taichi", "/api/v1/workers/poll", ""))
 	if offer.Job.ID != "ONS-7" || offer.Job.Attempt != 1 || *offer.Job.Priority != 2 ||
 		offer.Job.Issue != (Issue{ID: "i-ONS-7", Identifier: "ONS-7", Title: "story ONS-7"}) ||
-		!reflect.DeepEqual(offer.Job.Requires, j.Requires) || !offer.Lease.Expires.Equal(c.now().Add(time.Minute)) ||
+		!reflect.DeepEqual(offer.Job.Requires.Capabilities, j.Requires.Capabilities) || offer.Job.Requires.Axes() != j.Requires.Axes() || !offer.Lease.Expires.Equal(c.now().Add(time.Minute)) ||
 		!reflect.DeepEqual(offer.Run, j.Run) {
 		t.Fatalf("%+v", offer)
 	}

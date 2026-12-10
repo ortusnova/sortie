@@ -314,7 +314,8 @@ func TestNonGreedySurplus(t *testing.T) {
 			{MemGiB: Bound{Min: math.NaN()}},
 			{DiskGiB: Bound{Min: 1, Max: math.Inf(1)}},
 		} {
-			if _, err := (Requires{}).WithBounds(axes); err == nil {
+			z := Requires{}
+			if _, err := z.WithBounds(axes); err == nil {
 				t.Fatalf("WithBounds(%+v) = nil error", axes)
 			}
 		}
@@ -329,7 +330,8 @@ func TestPlacementChargesTheGrant(t *testing.T) {
 	d.RunSlots = 2
 	d.Free = Free{CPU: 32, MemGiB: 128, DiskGiB: 400}
 	m.CheckIn("big", d)
-	r, err := (Requires{Capabilities: []string{"smolvm"}}).WithBounds(Axes{
+	r0 := Requires{Capabilities: []string{"smolvm"}}
+	r, err := r0.WithBounds(Axes{
 		CPU: Bound{Min: 2, Max: 12}, MemGiB: Bound{Min: 4, Max: 24}, DiskGiB: Bound{Min: 10, Max: 40}})
 	if err != nil {
 		t.Fatal(err)
