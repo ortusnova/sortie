@@ -301,10 +301,16 @@ func queueWait(q worker.Queued, workers []worker.Worker) waitResponse {
 	return w
 }
 
+// gpuCapability is the capability a worker declaring a gpu offers.
+const gpuCapability = "gpu"
+
+// hasAll reports whether the declaration offers every capability listed,
+// a gpu included when the worker declares one.
 func hasAll(d worker.Declaration, caps []string) bool {
 	for _, c := range caps {
 		switch {
-		case c == "kvm" && d.KVM, c == "nested" && d.Nested, c == d.OS, c == d.Arch, slices.Contains(d.Backends, c):
+		case c == "kvm" && d.KVM, c == "nested" && d.Nested, c == gpuCapability && d.GPU != "",
+			c == d.OS, c == d.Arch, slices.Contains(d.Backends, c):
 		default:
 			return false
 		}
