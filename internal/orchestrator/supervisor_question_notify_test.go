@@ -233,8 +233,9 @@ func TestQuestionClosed_StoryLeftTheState(t *testing.T) {
 	q.Stories = []string{"ONS-77", "ONS-39"}
 	asked := h.o.Supervisor().AskPerson(t.Context(), q)
 
+	terminalStates := []string{"Done", "Canceled"}
 	candidates := []domain.Issue{{ID: "id-77", Identifier: "ONS-77", State: "In Progress"}}
-	h.onLoop(t, func(ctx context.Context) { h.o.closeQuestionsOfLeftStories(ctx, candidates) })
+	h.onLoop(t, func(ctx context.Context) { h.o.reconcilePlatformFaultHolds(ctx, candidates, terminalStates) })
 	h.onLoop(t, func(context.Context) {
 		f := h.o.state.PlatformFaults[asked.Fault.ID]
 		if f == nil || len(f.Holds) != 2 || f.Holds[0].State != "In Progress" || f.Holds[1].State != "Todo" {
@@ -244,7 +245,7 @@ func TestQuestionClosed_StoryLeftTheState(t *testing.T) {
 
 	// ONS-77 moves on: its hold ends, and the question still holds ONS-39.
 	candidates[0].State = "In Review"
-	h.onLoop(t, func(ctx context.Context) { h.o.closeQuestionsOfLeftStories(ctx, candidates) })
+	h.onLoop(t, func(ctx context.Context) { h.o.reconcilePlatformFaultHolds(ctx, candidates, terminalStates) })
 	h.onLoop(t, func(context.Context) {
 		f := h.o.state.PlatformFaults[asked.Fault.ID]
 		if f == nil || len(f.Holds) != 1 || f.Holds[0].Identifier != "ONS-39" {
@@ -262,7 +263,7 @@ func TestQuestionClosed_StoryLeftTheState(t *testing.T) {
 	h.tracker.mu.Lock()
 	h.tracker.states["id-39"] = "Done"
 	h.tracker.mu.Unlock()
-	h.onLoop(t, func(ctx context.Context) { h.o.closeQuestionsOfLeftStories(ctx, candidates) })
+	h.onLoop(t, func(ctx context.Context) { h.o.reconcilePlatformFaultHolds(ctx, candidates, terminalStates) })
 	h.onLoop(t, func(context.Context) {
 		if _, open := h.o.state.PlatformFaults[asked.Fault.ID]; open {
 			t.Error("the question is still open")
@@ -288,7 +289,7 @@ func TestQuestionClosed_StoryLeftTheState(t *testing.T) {
 	proof := liveProofQuestion()
 	proofAsked := h.o.Supervisor().AskPerson(t.Context(), proof)
 	h.onLoop(t, func(ctx context.Context) {
-		h.o.closeQuestionsOfLeftStories(ctx, candidates)
+		h.o.reconcilePlatformFaultHolds(ctx, candidates, terminalStates)
 		if _, open := h.o.state.PlatformFaults[proofAsked.Fault.ID]; open {
 			t.Error("the live-proof question is still open after its story left its state")
 		}
@@ -322,8 +323,9 @@ func TestQuestionForPerson_RestartWithAQuestionOpen(t *testing.T) {
 	h2, person2 := questionHarness(t, restarted)
 	h2.store, h2.o.store = store, store
 
+	terminalStates := []string{"Done", "Canceled"}
 	candidates := []domain.Issue{{ID: "id-77", Identifier: "ONS-77", State: "In Progress"}}
-	h2.onLoop(t, func(ctx context.Context) { h2.o.closeQuestionsOfLeftStories(ctx, candidates) })
+	h2.onLoop(t, func(ctx context.Context) { h2.o.reconcilePlatformFaultHolds(ctx, candidates, terminalStates) })
 	if joined := h2.o.Supervisor().AskPerson(t.Context(), credentialQuestion()); !joined.Existing || joined.Fault.ID != asked.Fault.ID {
 		t.Fatalf("question after the restart = %+v, want it joined to the restored one", joined)
 	}
@@ -332,8 +334,8 @@ func TestQuestionForPerson_RestartWithAQuestionOpen(t *testing.T) {
 	}
 
 	candidates[0].State = "Done"
-	h2.onLoop(t, func(ctx context.Context) { h2.o.closeQuestionsOfLeftStories(ctx, candidates) })
-	h2.onLoop(t, func(ctx context.Context) { h2.o.closeQuestionsOfLeftStories(ctx, candidates) })
+	h2.onLoop(t, func(ctx context.Context) { h2.o.reconcilePlatformFaultHolds(ctx, candidates, terminalStates) })
+	h2.onLoop(t, func(ctx context.Context) { h2.o.reconcilePlatformFaultHolds(ctx, candidates, terminalStates) })
 	got := sent(h2, person2)
 	if len(got) != 1 || got[0].Envelope.EventType != domain.EventQuestionClosed || questionOf(t, got[0]).QuestionID != asked.Fault.ID {
 		t.Fatalf("notifications = %+v, want the restored question's close once", got)
