@@ -39,7 +39,7 @@ func remoteCfg() config.ServiceConfig {
 		Kind: config.EnvironmentKindRemote,
 		Remote: config.RemoteConfig{
 			IdentityHeader: "X-W",
-			Requires:       config.RemoteRequirements{Capabilities: []string{"linux"}, CPU: 2, MemGiB: 4, DiskGiB: 10},
+			Requires:       config.RemoteRequirements{Capabilities: []string{"linux"}, CPU: config.Bound(2), MemGiB: config.Bound(4), DiskGiB: config.Bound(10)},
 			Backend:        "smolvm",
 			Image:          "ghcr.io/ortusnova/agent:1",
 			Credentials:    []config.RemoteCredential{{Name: "anthropic", Env: "ANTHROPIC_API_KEY", Hosts: []string{"api.anthropic.com"}}},

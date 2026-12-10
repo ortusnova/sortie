@@ -52,7 +52,7 @@ func TestEnvironmentConfig_Remote(t *testing.T) {
 	}
 	want := RemoteConfig{
 		IdentityHeader: "X-Forwarded-User",
-		Requires:       RemoteRequirements{Capabilities: []string{"nested", "x86_64"}, CPU: 2, MemGiB: 7.5, DiskGiB: 40},
+		Requires:       RemoteRequirements{Capabilities: []string{"nested", "x86_64"}, CPU: Bound(2), MemGiB: Bound(7.5), DiskGiB: Bound(40)},
 		Backend:        "firecracker",
 		Image:          "ghcr.io/ortusnova/agent:1",
 		Credentials:    []RemoteCredential{{Name: "anthropic", Env: "ANTHROPIC_API_KEY", Hosts: []string{"api.anthropic.com"}, Header: "x-api-key"}},
@@ -181,7 +181,7 @@ func TestEnvironmentConfig_RemoteRepositories(t *testing.T) {
 	want := Repository{
 		Name: "homelab", URL: "https://example.com/o/homelab.git", Base: "trunk", BranchPrefix: defaultRepoBranchPrefix,
 		Provider: "github", Project: "o/homelab", MaxBundleMiB: defaultRepoMaxBundleMiB,
-		Image: "ghcr.io/ortusnova/homelab:1", Requires: &RemoteRequirements{Capabilities: []string{"nested"}, CPU: 4},
+		Image: "ghcr.io/ortusnova/homelab:1", Requires: &RemoteRequirements{Capabilities: []string{"nested"}, CPU: Bound(4)},
 	}
 	if !reflect.DeepEqual(*homelab, want) {
 		t.Errorf("homelab = %+v, want %+v", *homelab, want)
@@ -364,8 +364,8 @@ func TestEnvironmentConfig_RemoteProfiles(t *testing.T) {
 		t.Fatalf("NewServiceConfig() error = %v", err)
 	}
 	want := map[string]JobProfile{
-		"nested": {Image: "live-proof.smolmachine", Requires: RemoteRequirements{Capabilities: []string{"nested"}, CPU: 4, MemGiB: 8, DiskGiB: 40}},
-		"bare":   {Requires: RemoteRequirements{CPU: 2}},
+		"nested": {Image: "live-proof.smolmachine", Requires: RemoteRequirements{Capabilities: []string{"nested"}, CPU: Bound(4), MemGiB: Bound(8), DiskGiB: Bound(40)}},
+		"bare":   {Requires: RemoteRequirements{CPU: Bound(2)}},
 	}
 	if !reflect.DeepEqual(cfg.Environment.Remote.Profiles, want) {
 		t.Fatalf("Profiles = %+v, want %+v", cfg.Environment.Remote.Profiles, want)

@@ -38,9 +38,9 @@ var remoteSchemaFields = []FieldDef{
 	{Name: "backend", Type: FieldString},
 	{Name: "requires", Type: FieldMap, Nested: []FieldDef{
 		{Name: "capabilities", Type: FieldStringList},
-		{Name: "cpu", Type: FieldNumber},
-		{Name: "mem_gib", Type: FieldNumber},
-		{Name: "disk_gib", Type: FieldNumber},
+		{Name: "cpu", Type: FieldMap},
+		{Name: "mem_gib", Type: FieldMap},
+		{Name: "disk_gib", Type: FieldMap},
 	}},
 	{Name: "credentials", Type: FieldSequence},
 	{Name: "flows", Type: FieldMap, Nested: func() []FieldDef {
@@ -213,12 +213,93 @@ type ForgeGate struct {
 }
 
 // RemoteRequirements is what each remote job needs of a worker: every
-// capability listed, and at least the CPUs, memory and disk free.
+// capability listed, and on each of three independent resource axes at
+// least the bound's minimum free. The axes sit strictly apart from the
+// capabilities: a capability never raises or lowers a bound.
 type RemoteRequirements struct {
 	Capabilities []string
-	CPU          float64
-	MemGiB       float64
-	DiskGiB      float64
+	// CPU, MemGiB and DiskGiB are each the least a job is admitted with;
+	// a flat scalar written in the workflow has Min == Max.
+	CPU     Bounds
+	MemGiB  Bounds
+	DiskGiB Bounds
+}
+
+// Bounds is one resource axis of a job's requirements, as a workflow
+// writes it: a flat scalar, which sets Min and Max alike, or a mapping
+// {min, max}, which asks for min free and may take up to max when the
+// worker has the room to spare. Neither may be negative, nor max below
+// min.
+type Bounds struct {
+	// Min is the least a job is admitted with.
+	Min float64
+	// Max is the most a job may take when its worker has room to spare.
+	Max float64
+}
+
+// Bound returns the bounds a flat scalar sets: min == max == n.
+func Bound(n float64) Bounds { return Bounds{Min: n, Max: n} }
+
+// Validate checks the resource axes of a requirement that was built
+// rather than read from a workflow: each must be a bound.
+func (r RemoteRequirements) Validate() error {
+	for _, axis := range []struct {
+		field string
+		b     Bounds
+	}{{remoteField + ".requires.cpu", r.CPU}, {remoteField + ".requires.mem_gib", r.MemGiB},
+		{remoteField + ".requires.disk_gib", r.DiskGiB}} {
+		if !axis.b.Valid() {
+			return &ConfigError{Field: axis.field, Message: fmt.Sprintf("needs 0 <= min <= max, got {min: %v, max: %v}", axis.b.Min, axis.b.Max)}
+		}
+	}
+	return nil
+}
+
+// Valid reports whether b is a bound a job may run with.
+func (b Bounds) Valid() bool { return b.Min >= 0 && b.Max >= b.Min }
+
+// remoteBoundsKeys are the keys of a {min, max} bound.
+var remoteBoundsKeys = []string{"min", "max"}
+
+// parseRemoteBounds reads one resource axis of a requires mapping: a flat
+// scalar, which normalizes to min == max, or a {min, max} mapping.
+func parseRemoteBounds(raw any, field string) (Bounds, error) {
+	switch v := raw.(type) {
+	case nil:
+		return Bounds{}, nil
+	case map[string]any:
+		if err := refuseUnknownKeys(v, field, remoteBoundsKeys); err != nil {
+			return Bounds{}, err
+		}
+		var b Bounds
+		for _, end := range []struct {
+			key string
+			dst *float64
+		}{{"min", &b.Min}, {"max", &b.Max}} {
+			raw, exists := v[end.key]
+			if !exists || raw == nil {
+				return Bounds{}, &ConfigError{Field: field + "." + end.key, Message: "is required: a bound names both min and max"}
+			}
+			n, ok := number(raw)
+			if !ok {
+				return Bounds{}, typeError(field+"."+end.key, "number", raw)
+			}
+			*end.dst = n
+		}
+		if !b.Valid() {
+			return Bounds{}, &ConfigError{Field: field, Message: fmt.Sprintf("needs 0 <= min <= max, got {min: %v, max: %v}", b.Min, b.Max)}
+		}
+		return b, nil
+	default:
+		n, ok := number(raw)
+		if !ok {
+			return Bounds{}, typeError(field, "number or mapping {min, max}", raw)
+		}
+		if n < 0 {
+			return Bounds{}, &ConfigError{Field: field, Message: fmt.Sprintf("must not be negative, got %v", n)}
+		}
+		return Bounds{Min: n, Max: n}, nil
+	}
 }
 
 // RemoteCredential names a credential the agent needs under the remote
@@ -514,22 +595,15 @@ func parseRemoteRequirements(value any, field string) (RemoteRequirements, error
 			req.Capabilities = append(req.Capabilities, s)
 		}
 	}
-	for _, size := range []struct {
+	for _, axis := range []struct {
 		key string
-		dst *float64
+		dst *Bounds
 	}{{"cpu", &req.CPU}, {"mem_gib", &req.MemGiB}, {"disk_gib", &req.DiskGiB}} {
-		raw, exists := m[size.key]
-		if !exists || raw == nil {
-			continue
+		b, err := parseRemoteBounds(m[axis.key], field+"."+axis.key)
+		if err != nil {
+			return req, err
 		}
-		n, ok := number(raw)
-		if !ok {
-			return req, typeError(field+"."+size.key, "number", raw)
-		}
-		if n < 0 {
-			return req, &ConfigError{Field: field + "." + size.key, Message: fmt.Sprintf("must not be negative, got %v", n)}
-		}
-		*size.dst = n
+		*axis.dst = b
 	}
 	return req, nil
 }

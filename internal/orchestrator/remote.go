@@ -421,8 +421,8 @@ func remoteJob(ctx context.Context, cfg config.ServiceConfig, issue domain.Issue
 		WorkstreamID: workstreamOf(issue),
 		Priority:     issue.Priority,
 		Issue:        worker.Issue{ID: issue.ID, Identifier: issue.Identifier, Title: issue.Title},
-		Requires: remoteRequires(rc, profile),
-		Flows:    maps.Clone(rc.Flows),
+		Requires:     remoteRequires(rc, profile),
+		Flows:        maps.Clone(rc.Flows),
 		Run: worker.Run{
 			Backend:        rc.Backend,
 			Image:          remoteImage(rc, profile),
@@ -472,7 +472,18 @@ func remoteRequires(rc config.RemoteConfig, profile string) worker.Requires {
 	if caps == nil {
 		caps = []string{}
 	}
-	return worker.Requires{Capabilities: caps, CPU: requires.CPU, MemGiB: requires.MemGiB, DiskGiB: requires.DiskGiB}
+	r := worker.Requires{Capabilities: caps}
+	if err := requires.Validate(); err != nil {
+		return r
+	}
+	if withBounds, err := r.WithBounds(worker.Axes{
+		CPU:     worker.Bound{Min: requires.CPU.Min, Max: requires.CPU.Max},
+		MemGiB:  worker.Bound{Min: requires.MemGiB.Min, Max: requires.MemGiB.Max},
+		DiskGiB: worker.Bound{Min: requires.DiskGiB.Min, Max: requires.DiskGiB.Max},
+	}); err == nil {
+		return withBounds
+	}
+	return r
 }
 
 // remoteImage returns the image a job of rc's repository runs in: the
@@ -1029,6 +1040,13 @@ func outcomeReason(out worker.Outcome) string {
 		return out.Reason
 	case out.Succeeded:
 		return "the worker reported the attempt succeeded"
+	}
+	if out.Yielded {
+		why := out.YieldReason
+		if why == "" {
+			why = "pressure"
+		}
+		return "the worker yielded the attempt under " + why
 	}
 	return "worker reported failure"
 }

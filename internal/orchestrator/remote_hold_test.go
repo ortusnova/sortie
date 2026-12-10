@@ -20,12 +20,12 @@ func remoteHoldConfig(t *testing.T, maxAgents int) config.ServiceConfig {
 	cfg.Agent.MaxConcurrentAgents = maxAgents
 	repos := []config.Repository{
 		{Name: "homelab", URL: "https://forge.invalid/o/homelab.git", Base: "main", BranchPrefix: "sortie/", Provider: "github", Project: "o/homelab",
-			Requires: &config.RemoteRequirements{Capabilities: []string{"nested"}, CPU: 8, MemGiB: 20, DiskGiB: 200}},
+			Requires: &config.RemoteRequirements{Capabilities: []string{"nested"}, CPU: config.Bound(8), MemGiB: config.Bound(20), DiskGiB: config.Bound(200)}},
 		{Name: "sortie", URL: "https://forge.invalid/o/sortie.git", Base: "main", BranchPrefix: "sortie/", Provider: "github", Project: "o/sortie"},
 	}
 	cfg.Environment = config.EnvironmentConfig{Kind: config.EnvironmentKindRemote, Remote: config.RemoteConfig{
 		IdentityHeader: "X-W", Backend: "smolvm", Image: "ghcr.io/ortusnova/agent:1",
-		Requires: config.RemoteRequirements{CPU: 2, MemGiB: 4, DiskGiB: 10},
+		Requires: config.RemoteRequirements{CPU: config.Bound(2), MemGiB: config.Bound(4), DiskGiB: config.Bound(10)},
 		Flows:    remoteFlowURLs(), LeaseTTLMS: 60000,
 		Repositories: repos, Repository: &repos[1], DefaultRepository: "sortie",
 	}}
