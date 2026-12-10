@@ -337,18 +337,23 @@ type holdSlotResponse struct {
 }
 
 // workerWaitResponse is the JSON wire format for why no worker can take
-// a remote job now: the capabilities the job requires, and per
-// checked-in worker what it lacks.
+// a remote job now: the capabilities and predicates the job requires,
+// and per checked-in worker what it lacks.
 type workerWaitResponse struct {
-	Capabilities []string `json:"capabilities"`
-	Waiting      []string `json:"waiting"`
+	Capabilities []string                     `json:"capabilities"`
+	Predicates   *worker.CapabilityPredicates `json:"predicates,omitempty"`
+	Waiting      []string                     `json:"waiting"`
 }
 
 func toWorkerWaitResponse(w *orchestrator.WorkerHold) *workerWaitResponse {
 	if w == nil {
 		return nil
 	}
-	return &workerWaitResponse{Capabilities: nonNil(w.Capabilities), Waiting: nonNil(w.Waiting)}
+	return &workerWaitResponse{
+		Capabilities: nonNil(w.Capabilities),
+		Predicates:   w.Predicates.Clone(),
+		Waiting:      nonNil(w.Waiting),
+	}
 }
 
 // egressHoldResponse is the JSON wire format for why a remote job is not

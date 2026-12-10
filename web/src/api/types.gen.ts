@@ -104,6 +104,17 @@ export interface AttentionItemResponse {
   evidence: AttentionEvidenceResponse;
 }
 
+export interface Axes {
+  cpu: Bound;
+  mem_gib: Bound;
+  disk_gib: Bound;
+}
+
+export interface Bound {
+  min: number;
+  max: number;
+}
+
 export interface BrokerInfo {
   http_url: string;
 }
@@ -137,6 +148,17 @@ export interface BudgetExhaustedResponse {
   configured_model?: string;
   status_text: string;
   status_text_full: string;
+}
+
+export interface CapabilityPredicates {
+  nested?: boolean;
+  gpu?: boolean;
+  gpu_model?: string;
+  gpu_vram_gib?: number;
+  gpu_arch?: string;
+  os?: string;
+  arch?: string;
+  deploy_env?: string;
 }
 
 export interface Capacity {
@@ -206,6 +228,13 @@ export interface Declaration {
   unmanaged?: Unmanaged[];
   capabilities?: string[];
   deploy_env?: string;
+  pressure?: Pressure;
+  pressure_level?: string;
+  pressure_gate_open?: boolean;
+  deferral_reason?: string;
+  gpu?: string;
+  gpu_vram_gib?: number;
+  gpu_arch?: string;
 }
 
 export interface DispatchPausedResponse {
@@ -626,6 +655,12 @@ export interface ParkedEntryResponse {
   status_text_full: string;
 }
 
+export interface Peak {
+  cpu_peak: number;
+  mem_peak_gib: number;
+  disk_peak_gib: number;
+}
+
 export interface PendingReactionResponse {
   issue_id: string;
   issue_identifier: string;
@@ -703,6 +738,22 @@ export interface PollHealthResponse {
 export interface PrLoopStationResponse {
   result: string;
   continuations: number;
+}
+
+export interface Pressure {
+  cpu: number;
+  mem: number;
+  io: number;
+}
+
+export interface PressureView {
+  listeners: boolean;
+  cpu: number;
+  mem: number;
+  io: number;
+  score: number;
+  gate_open: boolean;
+  deferral_reason?: string;
 }
 
 export interface PricesResponse {
@@ -802,9 +853,11 @@ export interface Report {
 
 export interface Requires {
   capabilities: string[] | null;
+  predicates?: CapabilityPredicates;
   cpu: number;
   mem_gib: number;
   disk_gib: number;
+  bounds?: Axes;
 }
 
 export interface RetryEntryResponse {
@@ -929,6 +982,16 @@ export interface RunResponse {
   stage_chain: string[] | null;
   issue_outcome: IssueOutcomeResponse | null;
   pr_loop: Record<string, PrLoopStationResponse> | null;
+}
+
+export interface RunTelemetry {
+  job: string;
+  attempt: number;
+  cpu: number;
+  mem_gib: number;
+  disk_gib: number;
+  requested: Axes;
+  peak?: Peak;
 }
 
 export interface RunningEntryResponse {
@@ -1609,11 +1672,14 @@ export interface Worker {
   declaration: Declaration;
   last_check_in: string;
   available: Capacity;
+  pressure: PressureView;
+  runs: RunTelemetry[] | null;
   gone: boolean;
 }
 
 export interface WorkerWaitResponse {
   capabilities: string[] | null;
+  predicates?: CapabilityPredicates;
   waiting: string[] | null;
 }
 

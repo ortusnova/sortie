@@ -507,3 +507,36 @@ func TestStateServesAForgeHold(t *testing.T) {
 		t.Errorf("waits = %v, want none: the hold waits on no worker", waits)
 	}
 }
+
+func TestStateWaitsReflectStructuredPredicates(t *testing.T) {
+	t.Parallel()
+
+	m := worker.NewMatcher(worker.NewTTLLeaser(time.Minute), func() time.Time { return viewNow }, nil)
+	m.CheckIn("p1", worker.Declaration{
+		OS: "linux", Arch: "x86_64", KVM: true, Backends: []string{"smolvm"},
+		DeployEnv: "dev", RunSlots: 2, Free: worker.Free{CPU: 16, MemGiB: 52, DiskGiB: 210},
+	})
+	wait := &orchestrator.WorkerHold{
+		Capabilities: []string{"smolvm"},
+		Predicates:   &worker.CapabilityPredicates{GPU: new(true), GPUVRAMGiB: new(24.0), DeployEnv: "prod"},
+		Waiting:      []string{"worker p1: no GPU; no VRAM; deploy_env dev != prod"},
+	}
+	snap := orchestrator.RuntimeSnapshotResult{
+		GeneratedAt: viewNow,
+		Held: []orchestrator.SnapshotHeldEntry{{
+			IssueID: "id-99", Identifier: "ONS-99",
+			Hold: orchestrator.SnapshotHold{Reason: orchestrator.SkipNoWorker, Since: viewNow.Add(-time.Minute), Worker: wait},
+		}},
+	}
+	ts := viewServer(t, Params{SnapshotFn: fixedSnapshot(snap), WorkersFn: func() *worker.Matcher { return m }})
+
+	waits := rows(t, getJSONMap(t, ts.URL+"/api/v1/state"), "waits")
+	if len(waits) != 1 {
+		t.Fatalf("waits = %v, want 1", waits)
+	}
+	w := waits[0]
+	if w["kind"] != "capability" || !strings.Contains(w["release"].(string), "gpu_vram>=24GiB") ||
+		!strings.Contains(w["release"].(string), "deploy_env=prod") {
+		t.Fatalf("waits[0] = %v, want capability wait naming gpu_vram>=24GiB and deploy_env=prod", w)
+	}
+}
