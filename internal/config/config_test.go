@@ -1176,6 +1176,70 @@ func TestNewServiceConfig(t *testing.T) {
 		assertStringEqual(t, "ConfigError.Message", "invalid integer value: not-a-number", ce.Message)
 	})
 
+	t.Run("MaxConsecutiveNoOpTurns/Default", func(t *testing.T) {
+		t.Parallel()
+		cfg, err := NewServiceConfig(map[string]any{})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assertIntEqual(t, "Agent.MaxConsecutiveNoOpTurns", DefaultMaxConsecutiveNoOpTurns, cfg.Agent.MaxConsecutiveNoOpTurns)
+	})
+
+	t.Run("MaxConsecutiveNoOpTurns/PositiveInteger", func(t *testing.T) {
+		t.Parallel()
+		cfg, err := NewServiceConfig(map[string]any{
+			"agent": map[string]any{"max_consecutive_no_op_turns": 5},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assertIntEqual(t, "Agent.MaxConsecutiveNoOpTurns", 5, cfg.Agent.MaxConsecutiveNoOpTurns)
+	})
+
+	t.Run("MaxConsecutiveNoOpTurns/StringCoercion", func(t *testing.T) {
+		t.Parallel()
+		cfg, err := NewServiceConfig(map[string]any{
+			"agent": map[string]any{"max_consecutive_no_op_turns": "4"},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assertIntEqual(t, "Agent.MaxConsecutiveNoOpTurns", 4, cfg.Agent.MaxConsecutiveNoOpTurns)
+	})
+
+	t.Run("MaxConsecutiveNoOpTurns/ExplicitZeroDisables", func(t *testing.T) {
+		t.Parallel()
+		cfg, err := NewServiceConfig(map[string]any{
+			"agent": map[string]any{"max_consecutive_no_op_turns": 0},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assertIntEqual(t, "Agent.MaxConsecutiveNoOpTurns", 0, cfg.Agent.MaxConsecutiveNoOpTurns)
+	})
+
+	t.Run("MaxConsecutiveNoOpTurns/NegativeRejected", func(t *testing.T) {
+		t.Parallel()
+		_, err := NewServiceConfig(map[string]any{
+			"agent": map[string]any{"max_consecutive_no_op_turns": -1},
+		})
+		assertConfigErrorField(t, err, "agent.max_consecutive_no_op_turns")
+		var ce *ConfigError
+		errors.As(err, &ce)
+		assertStringEqual(t, "ConfigError.Message", "must be non-negative", ce.Message)
+	})
+
+	t.Run("MaxConsecutiveNoOpTurns/NonIntegerRejected", func(t *testing.T) {
+		t.Parallel()
+		_, err := NewServiceConfig(map[string]any{
+			"agent": map[string]any{"max_consecutive_no_op_turns": "not-a-number"},
+		})
+		assertConfigErrorField(t, err, "agent.max_consecutive_no_op_turns")
+		var ce *ConfigError
+		errors.As(err, &ce)
+		assertStringEqual(t, "ConfigError.Message", "invalid integer value: not-a-number", ce.Message)
+	})
+
 	t.Run("MaxTokens", func(t *testing.T) {
 		t.Parallel()
 

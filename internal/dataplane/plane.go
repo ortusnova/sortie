@@ -61,10 +61,22 @@ const StdioProtocol = "sortie-stdio/1"
 // never sent the request.
 const StdioProtocolFiles = "sortie-stdio/2"
 
+// StdioProtocolProbe is the Upgrade token of a worker that answers both
+// [FrameSortieFilesRequest]/[FrameSortieFiles] and
+// [FrameWorkspaceProbeRequest]/[FrameWorkspaceProbe], so Sortie can read
+// live workspace git and .sortie state between turns. A worker on
+// [StdioProtocolFiles] or [StdioProtocol] is never sent a probe request.
+const StdioProtocolProbe = "sortie-stdio/3"
+
 // ErrNoSortieFiles reports an attempt whose worker cannot return the
 // agent's .sortie files before the session ends: it has no stream yet,
 // or it speaks [StdioProtocol].
 var ErrNoSortieFiles = errors.New("dataplane: the worker returns no .sortie files between turns")
+
+// ErrNoWorkspaceProbe reports an attempt whose worker cannot answer
+// live workspace probes between turns: it has no stream yet, or it speaks
+// [StdioProtocol] or [StdioProtocolFiles].
+var ErrNoWorkspaceProbe = errors.New("dataplane: the worker does not support workspace probes between turns")
 
 // MaxPRFile bounds the .sortie/pr.json a returned result carries.
 const MaxPRFile = 64 << 10
@@ -79,6 +91,65 @@ const MaxCriteriaFile = 64 << 10
 // MaxHandoffFile bounds the .sortie/handoff.json a returned result
 // carries.
 const MaxHandoffFile = 64 << 10
+
+// MaxWIPPatchFile bounds the optional wip_patch multipart part a
+// returned result carries for remote WIP preservation.
+const MaxWIPPatchFile = 1 << 20
+
+const (
+	// maxProbePaths caps the number of dirty or untracked file paths
+	// retained from a worker's workspace probe response.
+	maxProbePaths = 20
+
+	// maxProbeSubjects caps the number of commit subject lines retained
+	// from a worker's workspace probe response.
+	maxProbeSubjects = 10
+)
+
+// WorkspaceProbe is the bounded workspace state snapshot returned by a
+// worker on [StdioProtocolProbe] in answer to [FrameWorkspaceProbeRequest].
+type WorkspaceProbe struct {
+	// HeadSHA is the workspace's current HEAD commit SHA, empty when
+	// unborn or unavailable.
+	HeadSHA string `json:"head_sha,omitempty"`
+
+	// CommitsAhead is the number of commits HEAD is ahead of the base
+	// branch or seed commit.
+	CommitsAhead int `json:"commits_ahead"`
+
+	// CommitSubjects holds bounded recent commit subject lines ahead of
+	// base.
+	CommitSubjects []string `json:"commit_subjects,omitempty"`
+
+	// DirtyFiles holds bounded tracked modified/staged/deleted paths
+	// relative to the workspace root (excluding .sortie/).
+	DirtyFiles []string `json:"dirty_files,omitempty"`
+
+	// DirtyCount is the total count of dirty tracked files.
+	DirtyCount int `json:"dirty_count"`
+
+	// UntrackedFiles holds bounded untracked file paths relative to the
+	// workspace root (excluding .sortie/).
+	UntrackedFiles []string `json:"untracked_files,omitempty"`
+
+	// UntrackedCount is the total count of untracked files.
+	UntrackedCount int `json:"untracked_count"`
+
+	// WorktreeDigest is an optional worker-computed digest of uncommitted
+	// working-tree contents so repeated edits to the same dirty file are
+	// distinguishable between turns.
+	WorktreeDigest string `json:"worktree_digest,omitempty"`
+
+	// HasPRJSON reports whether .sortie/pr.json exists and is non-empty.
+	HasPRJSON bool `json:"has_pr_json,omitempty"`
+
+	// HasCriteriaJSON reports whether .sortie/criteria.json exists and is
+	// non-empty.
+	HasCriteriaJSON bool `json:"has_criteria_json,omitempty"`
+
+	// HasStatus reports whether .sortie/status exists and is non-empty.
+	HasStatus bool `json:"has_status,omitempty"`
+}
 
 // ErrClosed reports an attempt that ended before what was waited for
 // arrived.
@@ -117,6 +188,10 @@ type Result struct {
 	// Handoff is the agent's .sortie/handoff.json, nil when the worker
 	// returned none.
 	Handoff []byte
+
+	// WIPPatch is the optional bounded unified diff of uncommitted WIP
+	// returned by the worker, nil when the worker returned none.
+	WIPPatch []byte
 }
 
 // Options configures one attempt.
@@ -185,14 +260,20 @@ type Attempt struct {
 	worker    net.Conn
 	workerIn  *bufio.Reader
 	workerSet chan struct{}
-	// workerFiles is set when the worker speaks StdioProtocolFiles.
+	// workerFiles is set when the worker speaks StdioProtocolFiles or newer.
 	workerFiles bool
+	// workerProbe is set when the worker speaks StdioProtocolProbe.
+	workerProbe bool
 	// writeMu orders the frames written to the worker's stream.
 	writeMu sync.Mutex
 	// filesMu holds one files request at a time; files carries its
 	// answer.
-	filesMu    sync.Mutex
-	files      chan []byte
+	filesMu sync.Mutex
+	files   chan []byte
+	// probeMu holds one workspace probe request at a time; probe carries
+	// its answer.
+	probeMu    sync.Mutex
+	probe      chan []byte
 	session    net.Conn
 	relaying   bool
 	toolBearer string
@@ -226,7 +307,7 @@ func (p *Plane) Open(job string, attempt int, opts Options) (*Attempt, error) {
 		plane: p, key: attemptKey{job: job, attempt: uint64(attempt)}, opts: opts, logger: logger,
 		listener: ln, sockDir: dir,
 		resultSet: make(chan struct{}), workerSet: make(chan struct{}), closed: make(chan struct{}),
-		files: make(chan []byte, 1),
+		files: make(chan []byte, 1), probe: make(chan []byte, 1),
 	}
 	a.tools = &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -383,7 +464,7 @@ func (a *Attempt) acceptSession() {
 
 // attachWorker takes the worker's stdio stream, reporting false when the
 // attempt already has one or is closed.
-func (a *Attempt) attachWorker(conn net.Conn, in *bufio.Reader, files bool) bool {
+func (a *Attempt) attachWorker(conn net.Conn, in *bufio.Reader, files, probe bool) bool {
 	a.mu.Lock()
 	select {
 	case <-a.closed:
@@ -395,7 +476,7 @@ func (a *Attempt) attachWorker(conn net.Conn, in *bufio.Reader, files bool) bool
 		a.mu.Unlock()
 		return false
 	}
-	a.worker, a.workerIn, a.workerFiles = conn, in, files
+	a.worker, a.workerIn, a.workerFiles, a.workerProbe = conn, in, files, probe
 	close(a.workerSet)
 	a.mu.Unlock()
 	a.startRelay()
@@ -483,6 +564,60 @@ func (a *Attempt) SortieFiles(ctx context.Context) (map[string][]byte, error) {
 	}
 }
 
+// WorkspaceProbe asks a worker speaking [StdioProtocolProbe] for a live
+// snapshot of its workspace git and .sortie state and waits for the
+// answer. A worker on [StdioProtocol] or [StdioProtocolFiles] (or an
+// attempt with no open stream) returns [ErrNoWorkspaceProbe] immediately
+// without sending a frame; one that does not answer leaves the wait to
+// ctx.
+func (a *Attempt) WorkspaceProbe(ctx context.Context) (WorkspaceProbe, error) {
+	a.mu.Lock()
+	worker, capable := a.worker, a.workerProbe
+	a.mu.Unlock()
+	if worker == nil || !capable {
+		return WorkspaceProbe{}, ErrNoWorkspaceProbe
+	}
+	a.probeMu.Lock()
+	defer a.probeMu.Unlock()
+	select {
+	case <-a.probe: // an answer to a request that gave up waiting
+	default:
+	}
+	if err := a.writeWorker(worker, FrameWorkspaceProbeRequest, nil); err != nil {
+		return WorkspaceProbe{}, fmt.Errorf("dataplane: ask the worker for a workspace probe: %w", err)
+	}
+	select {
+	case raw := <-a.probe:
+		var answer WorkspaceProbe
+		if err := json.Unmarshal(raw, &answer); err != nil {
+			return WorkspaceProbe{}, fmt.Errorf("dataplane: decode the worker's workspace probe: %w", err)
+		}
+		if answer.CommitsAhead < 0 {
+			answer.CommitsAhead = 0
+		}
+		if answer.DirtyCount < len(answer.DirtyFiles) {
+			answer.DirtyCount = len(answer.DirtyFiles)
+		}
+		if answer.UntrackedCount < len(answer.UntrackedFiles) {
+			answer.UntrackedCount = len(answer.UntrackedFiles)
+		}
+		if len(answer.DirtyFiles) > maxProbePaths {
+			answer.DirtyFiles = answer.DirtyFiles[:maxProbePaths]
+		}
+		if len(answer.UntrackedFiles) > maxProbePaths {
+			answer.UntrackedFiles = answer.UntrackedFiles[:maxProbePaths]
+		}
+		if len(answer.CommitSubjects) > maxProbeSubjects {
+			answer.CommitSubjects = answer.CommitSubjects[:maxProbeSubjects]
+		}
+		return answer, nil
+	case <-a.closed:
+		return WorkspaceProbe{}, ErrClosed
+	case <-ctx.Done():
+		return WorkspaceProbe{}, context.Cause(ctx)
+	}
+}
+
 // relayWorker forwards the worker's frames to the session until the
 // agent's exit. A stream that ends before it is broken: the session is
 // left open and silent, as a stalled agent leaves it, and OnStdioBroken
@@ -494,6 +629,13 @@ func (a *Attempt) relayWorker(worker net.Conn, in *bufio.Reader, session net.Con
 		if err == nil && typ == FrameSortieFiles && a.speaksFiles() {
 			select {
 			case a.files <- payload:
+			default: // no request waits for it
+			}
+			continue
+		}
+		if err == nil && typ == FrameWorkspaceProbe && a.speaksProbe() {
+			select {
+			case a.probe <- payload:
 			default: // no request waits for it
 			}
 			continue
@@ -518,6 +660,12 @@ func (a *Attempt) speaksFiles() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.workerFiles
+}
+
+func (a *Attempt) speaksProbe() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.workerProbe
 }
 
 func (a *Attempt) broken(err error) {
@@ -636,10 +784,10 @@ func receiveResult(a *Attempt, w http.ResponseWriter, r *http.Request) {
 	default:
 	}
 	unbounded(w)
-	r.Body = http.MaxBytesReader(w, r.Body, a.opts.MaxBundleBytes+MaxPRFile+MaxStatusFile+MaxCriteriaFile+MaxHandoffFile+(64<<10))
+	r.Body = http.MaxBytesReader(w, r.Body, a.opts.MaxBundleBytes+MaxPRFile+MaxStatusFile+MaxCriteriaFile+MaxHandoffFile+MaxWIPPatchFile+(64<<10))
 	parts, err := r.MultipartReader()
 	if err != nil {
-		problem(w, http.StatusBadRequest, "invalid_result", "the result must be multipart/form-data with the parts bundle, pr, status, criteria and handoff")
+		problem(w, http.StatusBadRequest, "invalid_result", "the result must be multipart/form-data with the parts bundle, pr, status, criteria, handoff and wip_patch")
 		return
 	}
 	var res Result
@@ -672,7 +820,7 @@ func receiveResult(a *Attempt, w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			res.Bundle = path
-		case "pr", "status", "criteria", "handoff":
+		case "pr", "status", "criteria", "handoff", "wip_patch":
 			name, limit, dst := part.FormName(), int64(MaxPRFile), &res.PR
 			switch name {
 			case "status":
@@ -681,6 +829,8 @@ func receiveResult(a *Attempt, w http.ResponseWriter, r *http.Request) {
 				limit, dst = MaxCriteriaFile, &res.Criteria
 			case "handoff":
 				limit, dst = MaxHandoffFile, &res.Handoff
+			case "wip_patch":
+				limit, dst = MaxWIPPatchFile, &res.WIPPatch
 			}
 			body, err := io.ReadAll(io.LimitReader(part, limit+1))
 			if err != nil || int64(len(body)) > limit {
@@ -691,7 +841,7 @@ func receiveResult(a *Attempt, w http.ResponseWriter, r *http.Request) {
 			*dst = body
 		default:
 			cleanup()
-			problem(w, http.StatusBadRequest, "invalid_result", fmt.Sprintf("unknown result part %q; valid: bundle, pr, status, criteria, handoff", part.FormName()))
+			problem(w, http.StatusBadRequest, "invalid_result", fmt.Sprintf("unknown result part %q; valid: bundle, pr, status, criteria, handoff, wip_patch", part.FormName()))
 			return
 		}
 	}
@@ -731,6 +881,8 @@ func (a *Attempt) saveBundle(r io.Reader) (string, int, string) {
 func serveStdio(a *Attempt, w http.ResponseWriter, r *http.Request) {
 	protocol := StdioProtocol
 	switch upgrade := r.Header.Get("Upgrade"); {
+	case strings.EqualFold(upgrade, StdioProtocolProbe):
+		protocol = StdioProtocolProbe
 	case strings.EqualFold(upgrade, StdioProtocolFiles):
 		protocol = StdioProtocolFiles
 	case !strings.EqualFold(upgrade, StdioProtocol):
@@ -754,7 +906,9 @@ func serveStdio(a *Attempt, w http.ResponseWriter, r *http.Request) {
 		_ = conn.Close() //nolint:errcheck // the worker is gone
 		return
 	}
-	if !a.attachWorker(conn, rw.Reader, protocol == StdioProtocolFiles) {
+	files := protocol == StdioProtocolFiles || protocol == StdioProtocolProbe
+	probe := protocol == StdioProtocolProbe
+	if !a.attachWorker(conn, rw.Reader, files, probe) {
 		_ = conn.Close() //nolint:errcheck // a second stream is refused
 	}
 }

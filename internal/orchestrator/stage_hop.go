@@ -13,6 +13,7 @@ import (
 	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/logging"
 	"github.com/sortie-ai/sortie/internal/persistence"
+	"github.com/sortie-ai/sortie/internal/workspace"
 )
 
 // Values of the trigger attribute on the stage hop count reset record.
@@ -149,6 +150,105 @@ func markStageHopDispatched(ctx context.Context, state *State, store stageHopDis
 	hop.RunDispatched = true
 	if err := store.MarkStageHopDispatched(ctx, issueID); err != nil {
 		log.Error("failed to persist stage hop dispatch", slog.Any("error", err))
+	}
+}
+
+// isBuildToReviewHop reports whether ruleName chains via Next into a
+// review stage rule (either carrying gate: criteria or naming a review
+// rule/stage label), while ruleName itself is not a criteria gate.
+func isBuildToReviewHop(dispatch config.DispatchConfig, ruleName string) (source, target config.DispatchRule, ok bool) {
+	source, found := dispatch.RuleByName(ruleName)
+	if !found || source.Next == "" || source.Gate == config.GateCriteria {
+		return config.DispatchRule{}, config.DispatchRule{}, false
+	}
+	target, found = dispatch.RuleByName(source.Next)
+	if !found || target.Stage == "" {
+		return config.DispatchRule{}, config.DispatchRule{}, false
+	}
+	if target.Gate == config.GateCriteria || isReviewStageName(target.Name) || isReviewStageName(target.Stage) {
+		return source, target, true
+	}
+	return config.DispatchRule{}, config.DispatchRule{}, false
+}
+
+// isReviewStageName reports whether a rule name or stage label identifies
+// a review stage as a standalone token (e.g. "review", "stage-review",
+// "criteria_review", "stage:review").
+func isReviewStageName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "review" {
+		return true
+	}
+	for _, sep := range []string{"-", "_", ":", "/"} {
+		if strings.HasPrefix(lower, "review"+sep) ||
+			strings.HasSuffix(lower, sep+"review") ||
+			strings.Contains(lower, sep+"review"+sep) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasDeliverableForReview reports whether a completed build run has an
+// exported commit or an existing upstream commit/PR recorded in SCM
+// metadata that a review stage can inspect.
+func hasDeliverableForReview(result WorkerResult, scm SCMMetadataReader, log *slog.Logger) bool {
+	if strings.TrimSpace(result.ExportedCommit) != "" {
+		return true
+	}
+	if result.WorkspacePath != "" {
+		meta := scm.Read(result.WorkspacePath, log)
+		if strings.TrimSpace(meta.SHA) != "" || meta.PRNumber > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// shouldGuardZeroCommitBuildHop reports whether a normally exiting run
+// must be blocked from hopping into review because its build export
+// produced 0 new commits with no existing deliverable upstream commit/PR
+// and no no-change-needed declaration.
+func shouldGuardZeroCommitBuildHop(params HandleWorkerExitParams, entry *RunningEntry, result WorkerResult, log *slog.Logger) (source, target config.DispatchRule, blocked bool) {
+	if !result.ExportAttempted {
+		return config.DispatchRule{}, config.DispatchRule{}, false
+	}
+	if result.SoftStop && result.SoftStopReason == string(workspace.StatusNoChangeNeeded) {
+		return config.DispatchRule{}, config.DispatchRule{}, false
+	}
+	source, target, ok := isBuildToReviewHop(params.Dispatch, entry.RuleName)
+	if !ok {
+		return config.DispatchRule{}, config.DispatchRule{}, false
+	}
+	if hasDeliverableForReview(result, params.SCMMetadata, log) {
+		return config.DispatchRule{}, config.DispatchRule{}, false
+	}
+	return source, target, true
+}
+
+// zeroCommitBuildError returns the run-history error recorded when the
+// zero-commit build-to-review guard blocks a stage hop. It carries
+// [persistence.HandoffAbsenceErrorPrefix] so consecutive zero-commit
+// builds count toward the absence parking ceiling.
+func zeroCommitBuildError(sourceRule, targetRule string) error {
+	return fmt.Errorf("%sbuild stage %q exported 0 commits to advance to %q (no exported commit and no existing upstream commit or pull request)",
+		persistence.HandoffAbsenceErrorPrefix, sourceRule, targetRule)
+}
+
+// zeroCommitStoryFailure builds the diagnostic [StoryFailure] handed to
+// the next build retry via [prompt.FailureHandOver].
+func zeroCommitStoryFailure(sourceRule, targetRule string) *StoryFailure {
+	errMsg := fmt.Sprintf("build stage %q exported 0 commits and has no existing upstream commit or pull request; stage hop to %q was blocked", sourceRule, targetRule)
+	output := fmt.Sprintf(
+		"Stage %q finished without exporting any commits to the issue branch (exportIssueBranch produced 0 new commits and no deliverable upstream commit or pull request exists).\n"+
+			"Sortie refused to advance the issue to %q because there is nothing committed to review.\n"+
+			"Implement the required changes in the workspace, run the verification tests, commit your changes with git on the issue branch, and write .sortie/pr.json — or if the requested outcome already holds and nothing needs to change, write \"no-change-needed\" with your explanation to .sortie/status.",
+		sourceRule, targetRule,
+	)
+	return &StoryFailure{
+		Step:   "export",
+		Error:  errMsg,
+		Output: output,
 	}
 }
 

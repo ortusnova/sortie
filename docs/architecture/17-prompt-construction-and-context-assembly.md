@@ -75,7 +75,7 @@ A reaction run presents every comment it carries: the operator's render is chose
 `attempt` and `run` should be passed to the template because the workflow prompt may provide different instructions for:
 
 - first run (`attempt` null or absent)
-- continuation turn within an active multi-turn session (`run.is_continuation == true`)
+- continuation turn within an active multi-turn session (`run.is_continuation == true`). When a non-reaction template renders empty output on a continuation turn, Sortie synthesizes a state-aware continuation prompt from live per-turn telemetry (tool-call count and duration) and workspace state (commits ahead of base, bounded dirty/untracked file paths and counts, and `.sortie/{pr.json,criteria.json,status}` presence via local git or remote `sortie-stdio/3` probe with graceful fallback on older workers), tailoring guidance for dirty uncommitted files, clean committed branches missing their completion marker, no-op turns, and active progress.
 - retry after error/timeout/stall (`attempt >= 1`, `run.is_continuation == false`)
 - first run after a person releases a park (`attempt` null or absent, `run.is_continuation == false`, `park` set on turn 1): the run resumes the parked run's agent session where one was recorded and the agent kind can resume it, and `issue.comments` carries every comment of the issue
 

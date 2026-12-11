@@ -660,3 +660,160 @@ func TestSortieFilesWaitEndsWithTheContext(t *testing.T) {
 		t.Fatalf("err = %v, want the deadline", err)
 	}
 }
+
+// A worker that speaks sortie-stdio/3 answers both workspace probe (W/P)
+// and .sortie files (S/F) requests between turns without leaking either
+// frame to the agent session stream.
+func TestWorkspaceProbeBetweenTurns(t *testing.T) {
+	f := newFixture(t)
+	a := f.open(1, Options{})
+	conn, in := f.dialStdioAs(f.mint("ONS-30", 1)["stdio"], StdioProtocolProbe)
+	b := startBridge(a)
+	if err := a.WaitStdio(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	type probeAns struct {
+		probe WorkspaceProbe
+		err   error
+	}
+	gotProbe := make(chan probeAns, 1)
+	go func() {
+		p, err := a.WorkspaceProbe(context.Background())
+		gotProbe <- probeAns{p, err}
+	}()
+
+	typ, payload, err := ReadFrame(in)
+	if err != nil || typ != FrameWorkspaceProbeRequest || len(payload) != 0 {
+		t.Fatalf("worker got %q %q %v, want FrameWorkspaceProbeRequest", typ, payload, err)
+	}
+
+	// Send > maxProbePaths dirty entries to verify bounding preserves total count.
+	manyDirty := make([]string, maxProbePaths+5)
+	for i := range manyDirty {
+		manyDirty[i] = "file-" + string(rune('a'+i%26)) + ".go"
+	}
+	wirePayload, err := json.Marshal(WorkspaceProbe{
+		HeadSHA:        "deadbeef",
+		CommitsAhead:   2,
+		CommitSubjects: []string{"feat: one", "feat: two"},
+		DirtyFiles:     manyDirty,
+		DirtyCount:     len(manyDirty),
+		UntrackedFiles: []string{"new.go"},
+		UntrackedCount: 1,
+		WorktreeDigest: "digest-1",
+		HasPRJSON:      false,
+		HasStatus:      false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFrame(conn, FrameWorkspaceProbe, wirePayload); err != nil {
+		t.Fatal(err)
+	}
+
+	ans := waittest.Receive(t, gotProbe, "workspace probe response")
+	if ans.err != nil {
+		t.Fatalf("WorkspaceProbe error = %v", ans.err)
+	}
+	if ans.probe.HeadSHA != "deadbeef" || ans.probe.CommitsAhead != 2 || len(ans.probe.CommitSubjects) != 2 {
+		t.Fatalf("probe = %+v, want head deadbeef and 2 commits", ans.probe)
+	}
+	if ans.probe.DirtyCount != maxProbePaths+5 || len(ans.probe.DirtyFiles) != maxProbePaths {
+		t.Fatalf("dirty count=%d len=%d, want count=%d bounded len=%d", ans.probe.DirtyCount, len(ans.probe.DirtyFiles), maxProbePaths+5, maxProbePaths)
+	}
+	if ans.probe.UntrackedCount != 1 || len(ans.probe.UntrackedFiles) != 1 || ans.probe.UntrackedFiles[0] != "new.go" {
+		t.Fatalf("untracked = %+v, want [new.go]", ans.probe.UntrackedFiles)
+	}
+
+	// sortie-stdio/3 workers also retain sortie-stdio/2 S/F capability.
+	type filesAns struct {
+		files map[string][]byte
+		err   error
+	}
+	gotFiles := make(chan filesAns, 1)
+	go func() {
+		files, err := a.SortieFiles(context.Background())
+		gotFiles <- filesAns{files, err}
+	}()
+	typ, payload, err = ReadFrame(in)
+	if err != nil || typ != FrameSortieFilesRequest || len(payload) != 0 {
+		t.Fatalf("worker got %q %q %v, want FrameSortieFilesRequest", typ, payload, err)
+	}
+	if err := WriteFrame(conn, FrameSortieFiles, []byte(`{"status":"YmxvY2tlZAo="}`)); err != nil {
+		t.Fatal(err)
+	}
+	fAns := waittest.Receive(t, gotFiles, "sortie files on stdio/3")
+	if fAns.err != nil || string(fAns.files["status"]) != "blocked\n" {
+		t.Fatalf("files = %q %v, want status=blocked", fAns.files, fAns.err)
+	}
+
+	// Agent stdout remains untouched by W/P and S/F frames.
+	if err := WriteFrame(conn, FrameStdout, []byte("ok\n")); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(b.stdout).ReadString('\n')
+	if err != nil || line != "ok\n" {
+		t.Fatalf("bridge stdout %q %v", line, err)
+	}
+}
+
+// Workers on sortie-stdio/2 and sortie-stdio/1 are never sent W frames:
+// WorkspaceProbe returns ErrNoWorkspaceProbe immediately.
+func TestWorkspaceProbeFallbackOnOlderWorkers(t *testing.T) {
+	for _, proto := range []string{StdioProtocol, StdioProtocolFiles} {
+		t.Run(proto, func(t *testing.T) {
+			f := newFixture(t)
+			a := f.open(1, Options{})
+			_, _ = f.dialStdioAs(f.mint("ONS-30", 1)["stdio"], proto)
+			if err := a.WaitStdio(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.WorkspaceProbe(context.Background()); !errors.Is(err, ErrNoWorkspaceProbe) {
+				t.Fatalf("WorkspaceProbe(%s) err = %v, want ErrNoWorkspaceProbe", proto, err)
+			}
+		})
+	}
+}
+
+// A sortie-stdio/3 worker that does not answer a workspace probe respects
+// the caller's context deadline.
+func TestWorkspaceProbeWaitEndsWithContext(t *testing.T) {
+	f := newFixture(t)
+	a := f.open(1, Options{})
+	_, _ = f.dialStdioAs(f.mint("ONS-30", 1)["stdio"], StdioProtocolProbe)
+	if err := a.WaitStdio(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := a.WorkspaceProbe(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+	}
+}
+
+// receiveResult accepts the optional bounded wip_patch multipart part and
+// refuses one exceeding MaxWIPPatchFile.
+func TestResultCarriesWIPPatch(t *testing.T) {
+	f := newFixture(t)
+	a := f.open(1, Options{MaxBundleBytes: 64})
+	tok := f.mint("ONS-30", 1)["bundles"]
+
+	ct, body := multipartBody(t, map[string][]byte{"wip_patch": bytes.Repeat([]byte("p"), MaxWIPPatchFile+1)})
+	if resp := f.do(http.MethodPost, resultPath, tok, ct, body); resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized wip_patch: %d, want 413", resp.StatusCode)
+	}
+
+	const patch = "diff --git a/foo.go b/foo.go\n+func wip() {}\n"
+	ct, body = multipartBody(t, map[string][]byte{"bundle": []byte("b"), "wip_patch": []byte(patch)})
+	if resp := f.do(http.MethodPost, resultPath, tok, ct, body); resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("result with wip_patch: %d %s, want 204", resp.StatusCode, resp.Body)
+	}
+	res, err := a.Result(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(res.WIPPatch) != patch {
+		t.Fatalf("res.WIPPatch = %q, want %q", res.WIPPatch, patch)
+	}
+}

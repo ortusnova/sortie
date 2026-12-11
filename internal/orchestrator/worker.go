@@ -17,6 +17,7 @@ import (
 	"github.com/sortie-ai/sortie/internal/agent/agentcore"
 	"github.com/sortie-ai/sortie/internal/agent/procutil"
 	"github.com/sortie-ai/sortie/internal/config"
+	"github.com/sortie-ai/sortie/internal/dataplane"
 	"github.com/sortie-ai/sortie/internal/domain"
 	"github.com/sortie-ai/sortie/internal/environment"
 	"github.com/sortie-ai/sortie/internal/logging"
@@ -249,6 +250,10 @@ type WorkerResult struct {
 	// upstream's issue branch. Empty when the run configures no
 	// repository, or its export pushed nothing.
 	ExportedCommit string
+
+	// ExportAttempted is true when the run configured a repository and
+	// ran exportIssueBranch at exit.
+	ExportAttempted bool
 
 	// CriteriaFile is the .sortie/criteria.json the run left (see
 	// [CriteriaFile]); nil when it left none. Set only on
@@ -1492,13 +1497,39 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 	if cfg.Agent.MaxTurns < 1 {
 		logger.Warn("clamped agent max_turns to 1", slog.Int("configured_max_turns", cfg.Agent.MaxTurns))
 	}
+	maxNoOpTurns := cfg.Agent.MaxConsecutiveNoOpTurns
 	turnNumber := 1
 	activeStates := cfg.Tracker.ActiveStates
-	stageOption := prompt.WithStage(stageRenderFrom(ctx))
+	stageCtx := stageRenderFrom(ctx)
+	stageOption := prompt.WithStage(stageCtx)
 	firstTurnOptions := []prompt.RenderOption{stageOption}
 	if parkContext, ok := parkRenderFrom(ctx); ok {
 		firstTurnOptions = append(firstTurnOptions, prompt.WithPark(parkContext))
 	}
+
+	ruleName := sessionIdentityFrom(ctx).RuleName
+	if ruleName == "" {
+		ruleName = stageCtx.Current
+	}
+	var baseBranch string
+	if repoCfg := cfg.Environment.RepositorySet().Repository; repoCfg != nil {
+		baseBranch = repoCfg.Base
+	}
+	var remoteProbe func(context.Context) (dataplane.WorkspaceProbe, bool)
+	var seedCommit string
+	if ra, ok := workspaceEnv.(*remoteAttempt); ok {
+		remoteProbe = ra.probeWorkspace
+		seedCommit = ra.seedCommit()
+	}
+	contMonitor := newContinuationMonitor(continuationMonitorParams{
+		Target:           wsTarget,
+		WorkspacePath:    wsResult.Path,
+		BaseBranch:       baseBranch,
+		IsCriteriaReview: deps.ReactionKind == "" && isGateRule(cfg.Dispatch, ruleName),
+		RemoteProbe:      remoteProbe,
+		SeedCommit:       seedCommit,
+		Logger:           logger,
+	})
 
 	publishWorkerState := func(turn int) error {
 		if mcpConfigPath == "" {
@@ -1526,6 +1557,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 	}
 
 	relayTurnEvent := func(event domain.AgentEvent) {
+		contMonitor.observeEvent(event)
 		event.Usage = applyUsageOffset(event.Usage, verificationSpend)
 		if event.UsageByModel != nil {
 			event.UsageByModel = agentcore.AddUsageByModel(event.UsageByModel, verificationUsageByModel)
@@ -1590,6 +1622,11 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 	// changes, ends it.
 	suggestionBefore := pullRequestSuggestion(wsResult.Path)
 
+	if !skipTurns && (maxTurns > 1 || maxNoOpTurns == 1) {
+		contMonitor.captureBaseline(ctx)
+	}
+	var lastContinuation *prompt.ContinuationState
+
 	for !skipTurns {
 		if ctx.Err() != nil {
 			stopSessionBestEffort(ctx, deps.AgentAdapter, session, cfg, logger)
@@ -1626,7 +1663,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		case turnNumber == 1:
 			rendered, presentedComments, err = renderFirstTurnPrompt(tmpl, issueMap, attemptInt, maxTurns, continuation, firstTurnOptions...)
 		default:
-			rendered, err = prompt.BuildTurnPrompt(tmpl, issueMap, attemptInt, turnNumber, maxTurns, stageOption)
+			rendered, err = prompt.BuildTurnPromptWithContinuation(tmpl, issueMap, attemptInt, turnNumber, maxTurns, lastContinuation, stageOption)
 		}
 		cancelledAtEnding = ctx.Err() != nil
 		if err != nil {
@@ -1701,6 +1738,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 			)
 		}
 
+		contMonitor.beginTurn()
 		turnResult, err := runBoundedTurn(ctx, deps.AgentAdapter, session, domain.RunTurnParams{
 			Prompt:  rendered,
 			Issue:   issue,
@@ -1849,6 +1887,47 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 			if !isActiveState(issue.State, activeStates) {
 				break
 			}
+		}
+
+		if turnNumber < maxTurns || contMonitor.couldTripOnThisTurn(maxNoOpTurns) {
+			nextState, tripped := contMonitor.endTurn(runContextFrom(ctx), turnNumber, maxTurns, maxNoOpTurns)
+			if tripped {
+				reason := noOpThrashReason(nextState.ConsecutiveNoOpTurns, maxNoOpTurns)
+				noOpErr := fmt.Errorf("agent turn %d: %w", turnNumber, &domain.AgentError{
+					Kind:    domain.ErrTurnIncomplete,
+					Message: reason,
+				})
+				cancelledAtEnding = ctx.Err() != nil
+				stopSessionBestEffort(ctx, deps.AgentAdapter, session, cfg, logger)
+				finishWorkspace(workerRunOutcome(ctx, exitKindAtEnding(ctx, cancelledAtEnding), noOpErr, ""))
+				logger.Warn("no-op thrash circuit-breaker tripped, exiting worker",
+					slog.Int("turn_number", turnNumber),
+					slog.Int("max_turns", maxTurns),
+					slog.Int("consecutive_no_op_turns", nextState.ConsecutiveNoOpTurns),
+					slog.Int("max_consecutive_no_op_turns", maxNoOpTurns),
+					slog.String("reason", reason),
+				)
+				report(WorkerResult{
+					IssueID:            issue.ID,
+					Identifier:         issue.Identifier,
+					ExitKind:           exitKindAtEnding(ctx, cancelledAtEnding),
+					Error:              noOpErr,
+					TurnsCompleted:     turnsCompleted,
+					TurnsStarted:       turnsStarted,
+					WorkspacePath:      wsResult.Path,
+					AgentAdapter:       agentKind,
+					Attempt:            attempt,
+					SSHHost:            deps.SSHHost,
+					ObservedIssueState: observedIssueState,
+					Usage:              localUsage,
+					UsageMeasured:      localMeasured,
+					UnaccountedTurns:   localUnaccounted,
+					ModelName:          localModelName,
+					APIRequestCount:    localRequestCount,
+				})
+				return
+			}
+			lastContinuation = &nextState
 		}
 
 		if turnNumber >= maxTurns {
@@ -2051,7 +2130,9 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 	// and before the environment is released. A failed export fails the
 	// run, so no handoff happens without the work upstream.
 	var exportedCommit string
+	var exportAttempted bool
 	if repo != nil {
+		exportAttempted = true
 		var exportErr error
 		if ctx.Err() != nil {
 			exportErr = &ExportError{Err: fmt.Errorf("run stopped before the export: %w", context.Cause(ctx))}
@@ -2139,6 +2220,7 @@ func RunWorkerAttempt(ctx context.Context, issue domain.Issue, attempt *int, dep
 		UnaccountedTurns:             localUnaccounted,
 		HandedOffComments:            presentedComments,
 		ExportedCommit:               exportedCommit,
+		ExportAttempted:              exportAttempted,
 		CriteriaFile:                 criteriaFile,
 		HandoffParts:                 readHandoffParts(wsResult.Path, logger),
 	})

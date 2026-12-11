@@ -26,6 +26,13 @@ import (
 // files exchanged between the agent and the orchestrator.
 const SortieDir = ".sortie"
 
+// IsSortiePath reports whether relPath (relative to a workspace root)
+// names [SortieDir] or a path inside it.
+func IsSortiePath(relPath string) bool {
+	clean := filepath.ToSlash(strings.TrimPrefix(relPath, "./"))
+	return clean == SortieDir || strings.HasPrefix(clean, SortieDir+"/")
+}
+
 // HostDir is the reserved directory name inside a workspace that holds
 // files only the orchestrator writes, for a workspace whose agent runs in
 // an environment that mounts [SortieDir] alone: the agent there has no

@@ -385,6 +385,10 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 	var evidenceWithheld bool
 	var evidenceWorkObserved bool
 	var evidenceErr error
+	var zeroCommitBlocked bool
+	var zeroCommitSource config.DispatchRule
+	var zeroCommitTarget config.DispatchRule
+	var zeroCommitErr error
 	if workerResult.ExitKind == WorkerExitNormal {
 		issueIsActive = len(params.ActiveStates) == 0 || isActiveState(entry.Issue.State, params.ActiveStates)
 		blockedSoftStop = workerResult.SoftStop && workerResult.SoftStopReason == string(workspace.StatusBlocked)
@@ -393,8 +397,35 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 		observation, observationSource = resolveTerminalObservation(entry, workerResult)
 		terminal = isTerminalState(observation, params.TerminalStates)
 
+		if handoffPath && !terminal {
+			zeroCommitSource, zeroCommitTarget, zeroCommitBlocked = shouldGuardZeroCommitBuildHop(params, entry, workerResult, log)
+			if zeroCommitBlocked && len(params.TerminalStates) > 0 && params.TrackerAdapter != nil {
+				if verified, verifyErr := params.TrackerAdapter.FetchIssueStatesByIDs(ctx, []string{workerResult.IssueID}); verifyErr != nil {
+					log.Warn("zero-commit build guard verification read failed, blocking stage hop",
+						slog.Any("error", verifyErr),
+						slog.String("state_source", observationSource),
+					)
+				} else if verifiedState, ok := verified[workerResult.IssueID]; ok && isTerminalState(verifiedState, params.TerminalStates) {
+					log.Info("zero-commit build guard suppressed for terminal issue",
+						slog.String("state", verifiedState),
+						slog.String("state_source", "verified"),
+						slog.String("source_rule", zeroCommitSource.Name),
+						slog.String("target_rule", zeroCommitTarget.Name),
+					)
+					observation = verifiedState
+					observationSource = "verified"
+					terminal = true
+					zeroCommitBlocked = false
+				}
+			}
+			if zeroCommitBlocked {
+				zeroCommitErr = zeroCommitBuildError(zeroCommitSource.Name, zeroCommitTarget.Name)
+				metrics.IncHandoffTransitions(handoffWithheld)
+			}
+		}
+
 		policy := workerResult.HandoffEvidencePolicy.Effective()
-		if handoffPath && !terminal && policy != config.HandoffEvidenceOff {
+		if handoffPath && !terminal && !zeroCommitBlocked && policy != config.HandoffEvidenceOff {
 			evidenceResult = evaluateHandoffEvidence(ctx, workerResult, params.Environment, params.SCMMetadata, log)
 			if evidenceResult.Verdict == handoffEvidenceUndetermined {
 				log.Info("handoff evidence not determinable",
@@ -461,7 +492,10 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 		runError = cancelErr
 	}
 
-	if evidenceWithheld {
+	if zeroCommitBlocked {
+		status = "failed"
+		runError = zeroCommitErr
+	} else if evidenceWithheld {
 		status = "failed"
 		runError = evidenceErr
 	}
@@ -719,7 +753,7 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 	consecutiveAbsences := 0
 	absenceCeiling := handoffAbsenceCeiling(params.MaxConsecutiveAbsences)
 	absenceParked := false
-	if evidenceWithheld {
+	if evidenceWithheld || zeroCommitBlocked {
 		counts, countErr := params.Store.QueryConsecutiveHandoffAbsenceCounts(ctx, []string{workerResult.IssueID})
 		if countErr != nil {
 			// Conservative fallback when SQLite cannot answer. It may
@@ -740,13 +774,22 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 			}
 		}
 
-		log.Warn("handoff withheld by evidence policy",
-			slog.String("policy", string(workerResult.HandoffEvidencePolicy.Effective())),
-			slog.String("verdict", string(evidenceResult.Verdict)),
-			slog.String("reason", evidenceResult.Reason),
-			slog.Int("turns_completed", workerResult.TurnsCompleted),
-			slog.Int("consecutive_absences", consecutiveAbsences),
-		)
+		if zeroCommitBlocked {
+			log.Warn("zero-commit build-to-review guard blocked stage hop",
+				slog.String("source_rule", zeroCommitSource.Name),
+				slog.String("target_rule", zeroCommitTarget.Name),
+				slog.Int("turns_completed", workerResult.TurnsCompleted),
+				slog.Int("consecutive_absences", consecutiveAbsences),
+			)
+		} else {
+			log.Warn("handoff withheld by evidence policy",
+				slog.String("policy", string(workerResult.HandoffEvidencePolicy.Effective())),
+				slog.String("verdict", string(evidenceResult.Verdict)),
+				slog.String("reason", evidenceResult.Reason),
+				slog.Int("turns_completed", workerResult.TurnsCompleted),
+				slog.Int("consecutive_absences", consecutiveAbsences),
+			)
+		}
 
 		if consecutiveAbsences >= absenceCeiling {
 			parkHandoffAbsence(
@@ -862,6 +905,57 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 			delete(state.Claimed, workerResult.IssueID)
 			resetStageHop(ctx, state, params.Store, workerResult.IssueID, stageResetTerminal, log)
 			recordIssueOutcome(ctx, params.Store, terminalOutcome(workerResult.IssueID, observation, now), log)
+
+		case handoffPath && zeroCommitBlocked && absenceParked:
+			// Parking already cancelled the sequence, deleted any persisted
+			// retry, released the claim, and installed the durable runtime gate.
+
+		case handoffPath && zeroCommitBlocked:
+			// Zero-commit build stage refused to advance into review: keep
+			// the claim and schedule a build retry carrying diagnostic
+			// StoryFailure/FailureHandOver context instead of calling
+			// advanceStage.
+			if incumbent := retrySlotIncumbent(state, workerResult.IssueID); incumbent != nil {
+				logRetrySlotDeferral(log, triggerStoryFault, incumbent)
+				nextAttempt = incumbent.Attempt
+				retryDeferred = true
+			} else {
+				nextAttempt = NextAttempt(entry.RetryAttempt)
+				delayMS := computeBackoffDelay(nextAttempt, params.MaxRetryBackoffMS)
+				log.Warn("zero-commit build stage blocked from hopping to review, scheduling build retry",
+					slog.String("source_rule", zeroCommitSource.Name),
+					slog.String("target_rule", zeroCommitTarget.Name),
+					slog.Any("error", zeroCommitErr),
+					slog.Int("next_attempt", nextAttempt),
+					slog.Int64("delay_ms", delayMS),
+				)
+				ScheduleRetry(state, ScheduleRetryParams{
+					IssueID:             workerResult.IssueID,
+					Identifier:          workerResult.Identifier,
+					DisplayID:           entry.Issue.DisplayID,
+					Attempt:             nextAttempt,
+					DelayMS:             delayMS,
+					Error:               WorkerExitedErrorPrefix + zeroCommitErr.Error(),
+					LastSSHHost:         workerResult.SSHHost,
+					ContinuationContext: entry.ContinuationContext,
+					JobProfile:          entry.JobProfile,
+					ReactionKind:        entry.ReactionKind,
+					Continuation:        entry.Continuation,
+					AgentKind:           entry.AgentKind,
+					ConfiguredModel:     entry.ConfiguredModel,
+					RuleName:            entry.RuleName,
+					StageLineage:        entry.StageLineage,
+					RuleSettingsApplied: entry.RuleSettingsApplied,
+					TemplateID:          entry.TemplateID,
+					Logger:              log,
+
+					IssueIdentity: issueIdentityOf(entry.Issue),
+					Trigger:       triggerStoryFault,
+					Failure:       zeroCommitStoryFailure(zeroCommitSource.Name, zeroCommitTarget.Name),
+				}, params.OnRetryFire)
+				metrics.IncRetries(triggerStoryFault)
+				retryScheduled = true
+			}
 
 		case handoffPath && evidenceWithheld && absenceParked:
 			// Parking already cancelled the sequence, deleted any persisted
@@ -1157,8 +1251,9 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 			stillClaimed = false
 		}
 		// A made hop leaves the issue active on its next stage, which owns any
-		// reaction from here on, so the run that hopped seeds none.
-		reactionEnqueueAllowed := claimedAtExit && (handoffPath || stillClaimed) && !terminalSuppressed && !hopMade
+		// reaction from here on, so the run that hopped seeds none. A blocked
+		// zero-commit build hop seeds none either.
+		reactionEnqueueAllowed := claimedAtExit && (handoffPath || stillClaimed) && !terminalSuppressed && !hopMade && !zeroCommitBlocked
 		recordNoChange(ctx, params.Store, workerResult.IssueID, workerResult.NoChange, log)
 
 		// A failed criteria check seeds no reaction: auto-merge must never
@@ -1771,7 +1866,7 @@ func HandleWorkerExit(state *State, workerResult WorkerResult, params HandleWork
 		return outcome
 	case usageRefused && entry.UsageLimitNotified:
 		return outcome
-	case workerResult.ExitKind == WorkerExitNormal && !evidenceWithheld:
+	case workerResult.ExitKind == WorkerExitNormal && !evidenceWithheld && !zeroCommitBlocked:
 		lifecycle = "completion"
 		if workerResult.SoftStop {
 			eventType = domain.EventSessionStopped
