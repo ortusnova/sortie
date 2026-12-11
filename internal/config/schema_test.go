@@ -781,6 +781,20 @@ func TestValidateFrontMatter(t *testing.T) {
 			wantChecks: []string{"type_mismatch"},
 			wantFields: []string{"agent.max_consecutive_absences"},
 		},
+		{
+			name:      "agent.max_consecutive_no_op_turns known key produces no warning",
+			raw:       map[string]any{"agent": map[string]any{"max_consecutive_no_op_turns": 4}},
+			wantCount: 0,
+		},
+		{
+			name: "type mismatch agent.max_consecutive_no_op_turns is string abc",
+			raw: map[string]any{
+				"agent": map[string]any{"max_consecutive_no_op_turns": "abc"},
+			},
+			wantCount:  1,
+			wantChecks: []string{"type_mismatch"},
+			wantFields: []string{"agent.max_consecutive_no_op_turns"},
+		},
 
 		{
 			name:      "agent.stop_grace_ms known key produces no warning",

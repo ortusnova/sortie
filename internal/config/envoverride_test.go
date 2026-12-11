@@ -617,6 +617,39 @@ func TestApplyEnvOverrides(t *testing.T) {
 		assertEnvOverrideError(t, err, "agent.max_consecutive_absences", "must be greater than 0")
 	})
 
+	t.Run("agent max consecutive no-op turns override replaces file value", func(t *testing.T) {
+		t.Setenv("SORTIE_AGENT_MAX_CONSECUTIVE_NO_OP_TURNS", "6")
+
+		cfg, err := NewServiceConfig(map[string]any{
+			"agent": map[string]any{"max_consecutive_no_op_turns": 3},
+		})
+		if err != nil {
+			t.Fatalf("NewServiceConfig: unexpected error: %v", err)
+		}
+		if cfg.Agent.MaxConsecutiveNoOpTurns != 6 {
+			t.Errorf("Agent.MaxConsecutiveNoOpTurns = %d, want 6", cfg.Agent.MaxConsecutiveNoOpTurns)
+		}
+	})
+
+	t.Run("agent max consecutive no-op turns override zero disables circuit-breaker", func(t *testing.T) {
+		t.Setenv("SORTIE_AGENT_MAX_CONSECUTIVE_NO_OP_TURNS", "0")
+
+		cfg, err := NewServiceConfig(map[string]any{})
+		if err != nil {
+			t.Fatalf("NewServiceConfig: unexpected error: %v", err)
+		}
+		if cfg.Agent.MaxConsecutiveNoOpTurns != 0 {
+			t.Errorf("Agent.MaxConsecutiveNoOpTurns = %d, want 0", cfg.Agent.MaxConsecutiveNoOpTurns)
+		}
+	})
+
+	t.Run("agent max consecutive no-op turns negative override fails", func(t *testing.T) {
+		t.Setenv("SORTIE_AGENT_MAX_CONSECUTIVE_NO_OP_TURNS", "-2")
+
+		_, err := NewServiceConfig(map[string]any{})
+		assertEnvOverrideError(t, err, "agent.max_consecutive_no_op_turns", "must be non-negative")
+	})
+
 	t.Run("agent stop grace override reaches config with no YAML key", func(t *testing.T) {
 		t.Setenv("SORTIE_AGENT_STOP_GRACE_MS", "1500")
 

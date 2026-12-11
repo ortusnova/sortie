@@ -117,6 +117,7 @@ var knownFieldsRegistry = map[string]SectionSchema{
 			{Name: "max_monthly_cost_usd", Type: FieldNumber},
 			{Name: "token_warning_percent", Type: FieldInt},
 			{Name: "max_consecutive_absences", Type: FieldInt},
+			{Name: "max_consecutive_no_op_turns", Type: FieldInt},
 			{Name: "stop_grace_ms", Type: FieldInt},
 		},
 		AllowAdapterPassthrough: true,

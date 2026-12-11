@@ -32,6 +32,13 @@ const (
 	// FrameSortieFiles answers it: a JSON object of each file the agent
 	// wrote in .sortie, by its name, its content base64-encoded.
 	FrameSortieFiles byte = 'F'
+	// FrameWorkspaceProbeRequest asks the worker for a live snapshot of
+	// the workspace's git and .sortie state, from Sortie to a worker on
+	// [StdioProtocolProbe]. It has no payload.
+	FrameWorkspaceProbeRequest byte = 'W'
+	// FrameWorkspaceProbe answers [FrameWorkspaceProbeRequest]: a JSON
+	// object matching [WorkspaceProbe].
+	FrameWorkspaceProbe byte = 'P'
 )
 
 // MaxFramePayload bounds the payload of one frame.

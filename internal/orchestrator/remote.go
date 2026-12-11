@@ -1354,10 +1354,53 @@ var _ Repository = (*remoteRepository)(nil)
 // statusFileName is the agent's status file in .sortie.
 const statusFileName = "status"
 
+// wipPatchFile is the optional uncommitted WIP diff returned by a remote
+// worker and preserved in .sortie/wip.patch.
+const wipPatchFile = "wip.patch"
+
 // returnedSortieFiles are the files of the agent's .sortie directory a
 // worker returns with the issue branch: the pull request suggestion, the
 // status and a review's criteria verdict.
 var returnedSortieFiles = []string{pullRequestSuggestionFile, statusFileName, CriteriaFile}
+
+// workspaceProbeBound bounds the wait for a remote worker's workspace
+// probe after a turn.
+const workspaceProbeBound = 15 * time.Second
+
+// seedCommit returns the commit the remote workspace was seeded from, or
+// "" when the attempt has no seed.
+func (a *remoteAttempt) seedCommit() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.seed == nil {
+		return ""
+	}
+	return a.seed.Commit
+}
+
+// probeWorkspace asks a remote worker speaking sortie-stdio/3 for the
+// live workspace state snapshot. Workers speaking sortie-stdio/2 or
+// sortie-stdio/1 return (WorkspaceProbe{}, false) without error so the
+// continuation monitor degrades gracefully.
+func (a *remoteAttempt) probeWorkspace(ctx context.Context) (dataplane.WorkspaceProbe, bool) {
+	a.mu.Lock()
+	dp := a.dp
+	a.mu.Unlock()
+	if dp == nil {
+		return dataplane.WorkspaceProbe{}, false
+	}
+	wctx, cancel := context.WithTimeout(ctx, workspaceProbeBound)
+	defer cancel()
+	probe, err := dp.WorkspaceProbe(wctx)
+	if errors.Is(err, dataplane.ErrNoWorkspaceProbe) {
+		return dataplane.WorkspaceProbe{}, false
+	}
+	if err != nil {
+		a.logger.Warn("remote workspace probe failed after the turn", slog.Any("error", err))
+		return dataplane.WorkspaceProbe{}, false
+	}
+	return probe, true
+}
 
 // Seed builds the job's workspace seed, served on the bundles flow once
 // the job is queued.
@@ -1397,7 +1440,7 @@ func (r *remoteRepository) Seed(ctx context.Context, _ environment.Environment, 
 	if hold := access.hold(r.repo, r.ceiling); hold != nil {
 		return errors.New(hold.Text())
 	}
-	for _, name := range returnedSortieFiles {
+	for _, name := range append(slices.Clone(returnedSortieFiles), wipPatchFile) {
 		if err := workspacekit.RemoveSortieFile(ws.HostPath, name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("clear the previous .sortie/%s: %w", name, err)
 		}
@@ -1438,7 +1481,13 @@ func (r *remoteRepository) Export(ctx context.Context, _ environment.Environment
 	if err != nil {
 		return none, err
 	}
-	for name, data := range map[string][]byte{pullRequestSuggestionFile: res.PR, statusFileName: res.Status, CriteriaFile: res.Criteria, handoffPartsFile: res.Handoff} {
+	for name, data := range map[string][]byte{
+		pullRequestSuggestionFile: res.PR,
+		statusFileName:            res.Status,
+		CriteriaFile:              res.Criteria,
+		handoffPartsFile:          res.Handoff,
+		wipPatchFile:              res.WIPPatch,
+	} {
 		if data == nil {
 			continue
 		}

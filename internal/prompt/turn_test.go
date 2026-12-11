@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // branchingTemplate emits the full issue title on first turns and a
@@ -315,6 +316,309 @@ func TestBuildTurnPrompt(t *testing.T) {
 			if got != want {
 				t.Errorf("turn %d: got %q, want %q", turn, got, want)
 			}
+		}
+	})
+}
+
+func TestBuildContinuationPrompt(t *testing.T) {
+	t.Parallel()
+
+	t.Run("DirtyAndUntrackedWithZeroCommits_Build", func(t *testing.T) {
+		t.Parallel()
+
+		got := BuildContinuationPrompt(ContinuationState{
+			TurnNumber:        2,
+			MaxTurns:          10,
+			PrevTurnToolCalls: 4,
+			PrevTurnDuration:  12 * time.Second,
+			WorkspaceKnown:    true,
+			CommitsAhead:      0,
+			DirtyFiles:        []string{"internal/worker.go", "internal/exit.go"},
+			DirtyCount:        3,
+			UntrackedFiles:    []string{"internal/new_file.go"},
+			UntrackedCount:    1,
+		})
+		for _, want := range []string{
+			"turn 2 of 10",
+			"4 tool calls in 12s",
+			"0 commits ahead",
+			"internal/worker.go",
+			"internal/exit.go",
+			"1 more modified file",
+			"internal/new_file.go",
+			"run tests",
+			"commit",
+			".sortie/pr.json",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("prompt missing %q:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("DirtyFilesWithZeroCommits_CriteriaReview", func(t *testing.T) {
+		t.Parallel()
+
+		got := BuildContinuationPrompt(ContinuationState{
+			TurnNumber:        2,
+			MaxTurns:          5,
+			PrevTurnToolCalls: 1,
+			PrevTurnDuration:  500 * time.Millisecond,
+			IsCriteriaReview:  true,
+			WorkspaceKnown:    true,
+			CommitsAhead:      0,
+			DirtyFiles:        []string{"notes.txt"},
+			DirtyCount:        1,
+		})
+		for _, want := range []string{
+			"1 tool call in <1s",
+			"notes.txt",
+			".sortie/criteria.json",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("prompt missing %q:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("CommitsAheadCleanTreeMissingPRJSON_Build", func(t *testing.T) {
+		t.Parallel()
+
+		got := BuildContinuationPrompt(ContinuationState{
+			TurnNumber:        3,
+			MaxTurns:          10,
+			PrevTurnToolCalls: 2,
+			PrevTurnDuration:  25 * time.Second,
+			WorkspaceKnown:    true,
+			CommitsAhead:      2,
+			CommitSubjects:    []string{"feat: add continuation monitor", "test: cover circuit-breaker"},
+			HasPRJSON:         false,
+		})
+		for _, want := range []string{
+			"2 commits ahead of base",
+			"clean working tree",
+			"feat: add continuation monitor",
+			"test: cover circuit-breaker",
+			"acceptance criteria",
+			".sortie/pr.json",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("prompt missing %q:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("CommitsAheadCleanTreeMissingCriteriaJSON_Review", func(t *testing.T) {
+		t.Parallel()
+
+		got := BuildContinuationPrompt(ContinuationState{
+			TurnNumber:        2,
+			MaxTurns:          6,
+			PrevTurnToolCalls: 3,
+			PrevTurnDuration:  15 * time.Second,
+			IsCriteriaReview:  true,
+			WorkspaceKnown:    true,
+			CommitsAhead:      1,
+			CommitSubjects:    []string{"feat: implement guard"},
+			HasCriteriaJSON:   false,
+		})
+		for _, want := range []string{
+			"1 commit ahead of base",
+			"feat: implement guard",
+			".sortie/criteria.json",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("prompt missing %q:\n%s", want, got)
+			}
+		}
+		if strings.Contains(got, ".sortie/pr.json") {
+			t.Errorf("review prompt unexpectedly mentions .sortie/pr.json:\n%s", got)
+		}
+	})
+
+	t.Run("ZeroCommitsCleanTreeNoOpTurn_Build", func(t *testing.T) {
+		t.Parallel()
+
+		got := BuildContinuationPrompt(ContinuationState{
+			TurnNumber:           3,
+			MaxTurns:             10,
+			PrevTurnToolCalls:    0,
+			PrevTurnDuration:     3 * time.Second,
+			ConsecutiveNoOpTurns: 2,
+			WorkspaceKnown:       true,
+			CommitsAhead:         0,
+		})
+		for _, want := range []string{
+			"0 tool calls in 3s",
+			"0 commits ahead of base",
+			"clean working tree",
+			"last 2 turns made 0 tool calls",
+			"blocked",
+			"no-change-needed",
+			".sortie/status",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("prompt missing %q:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("ZeroCommitsCleanTreeNoOpTurn_Review", func(t *testing.T) {
+		t.Parallel()
+
+		got := BuildContinuationPrompt(ContinuationState{
+			TurnNumber:           2,
+			MaxTurns:             5,
+			PrevTurnToolCalls:    0,
+			PrevTurnDuration:     2 * time.Second,
+			ConsecutiveNoOpTurns: 1,
+			IsCriteriaReview:     true,
+			WorkspaceKnown:       true,
+		})
+		for _, want := range []string{
+			"0 tool calls",
+			".sortie/criteria.json",
+			"blocked",
+			".sortie/status",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("prompt missing %q:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("ActiveProgress_CommitsAndDirtyFiles", func(t *testing.T) {
+		t.Parallel()
+
+		got := BuildContinuationPrompt(ContinuationState{
+			TurnNumber:        4,
+			MaxTurns:          10,
+			PrevTurnToolCalls: 6,
+			PrevTurnDuration:  45 * time.Second,
+			WorkspaceKnown:    true,
+			CommitsAhead:      1,
+			CommitSubjects:    []string{"feat: wire monitor"},
+			DirtyFiles:        []string{"internal/orchestrator/worker.go"},
+			DirtyCount:        1,
+			HadWorkspaceDelta: true,
+		})
+		for _, want := range []string{
+			"6 tool calls in 45s",
+			"1 commit ahead of base",
+			"feat: wire monitor",
+			"internal/orchestrator/worker.go",
+			"Continue cleanly",
+			".sortie/pr.json",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("prompt missing %q:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("ActiveProgress_ToolCallsOnlyCleanTree", func(t *testing.T) {
+		t.Parallel()
+
+		got := BuildContinuationPrompt(ContinuationState{
+			TurnNumber:        2,
+			MaxTurns:          10,
+			PrevTurnToolCalls: 5,
+			PrevTurnDuration:  18 * time.Second,
+			WorkspaceKnown:    true,
+			CommitsAhead:      0,
+		})
+		for _, want := range []string{
+			"5 tool calls in 18s",
+			"0 commits ahead of base",
+			"clean working tree",
+			"Continue cleanly",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("prompt missing %q:\n%s", want, got)
+			}
+		}
+		if strings.Contains(got, "0 tool calls") {
+			t.Errorf("active progress turn should not report 0 tool calls:\n%s", got)
+		}
+	})
+
+	t.Run("FallbackWhenWorkspaceUnknown_NoOpVsActive", func(t *testing.T) {
+		t.Parallel()
+
+		noOp := BuildContinuationPrompt(ContinuationState{
+			TurnNumber:        2,
+			MaxTurns:          10,
+			PrevTurnToolCalls: 0,
+			PrevTurnDuration:  4 * time.Second,
+			WorkspaceKnown:    false,
+		})
+		for _, want := range []string{"0 tool calls", "blocked", ".sortie/status"} {
+			if !strings.Contains(noOp, want) {
+				t.Errorf("unknown-workspace no-op prompt missing %q:\n%s", want, noOp)
+			}
+		}
+
+		active := BuildContinuationPrompt(ContinuationState{
+			TurnNumber:        2,
+			MaxTurns:          10,
+			PrevTurnToolCalls: 3,
+			PrevTurnDuration:  9 * time.Second,
+			WorkspaceKnown:    false,
+		})
+		for _, want := range []string{"3 tool calls in 9s", "Continue cleanly", ".sortie/pr.json"} {
+			if !strings.Contains(active, want) {
+				t.Errorf("unknown-workspace active prompt missing %q:\n%s", want, active)
+			}
+		}
+	})
+}
+
+func TestBuildTurnPromptWithContinuation(t *testing.T) {
+	t.Parallel()
+
+	issue := map[string]any{"title": "Smart continuation"}
+
+	t.Run("EmptyContinuationUsesStateAwarePrompt", func(t *testing.T) {
+		t.Parallel()
+
+		tmpl, err := Parse(`{{ if not .run.is_continuation }}Initial: {{ .issue.title }}{{ end }}`, "WORKFLOW.md", 0)
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		state := &ContinuationState{
+			PrevTurnToolCalls: 2,
+			PrevTurnDuration:  10 * time.Second,
+			WorkspaceKnown:    true,
+			CommitsAhead:      0,
+			DirtyFiles:        []string{"pkg/a.go"},
+			DirtyCount:        1,
+		}
+		got, err := BuildTurnPromptWithContinuation(tmpl, issue, nil, 2, 10, state)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got == DefaultContinuationPrompt {
+			t.Fatal("got static DefaultContinuationPrompt, want state-aware prompt")
+		}
+		if !strings.Contains(got, "pkg/a.go") || !strings.Contains(got, "turn 2 of 10") {
+			t.Errorf("got %q, want state-aware dirty file prompt", got)
+		}
+	})
+
+	t.Run("NonEmptyContinuationKeepsTemplateOutput", func(t *testing.T) {
+		t.Parallel()
+
+		tmpl, err := Parse(branchingTemplate, "WORKFLOW.md", 0)
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		state := &ContinuationState{WorkspaceKnown: true, DirtyFiles: []string{"pkg/a.go"}, DirtyCount: 1}
+		got, err := BuildTurnPromptWithContinuation(tmpl, issue, nil, 2, 10, state)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != "Continue turn 2 cont=true" {
+			t.Errorf("got %q, want template continuation branch", got)
 		}
 	})
 }

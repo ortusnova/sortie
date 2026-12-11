@@ -1964,7 +1964,7 @@ func TestRunOnce(t *testing.T) {
 		wantCode    int
 		wantOutcome string
 	}{
-		{name: "succeeding session", agent: "agent:\n  kind: mock", wantCode: 0, wantOutcome: "succeeded"},
+		{name: "succeeding session", agent: "agent:\n  kind: mock\n  max_turns: 1", wantCode: 0, wantOutcome: "succeeded"},
 		{name: "failing session", agent: "agent:\n  kind: mock\n  max_sessions: 1\n  max_retry_backoff_ms: 50\nmock:\n  turn_outcomes: [failed]", wantCode: 2, wantOutcome: "failed"},
 	}
 

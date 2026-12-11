@@ -383,7 +383,20 @@ type AgentConfig struct {
 	// deployment that wants no absence checking sets
 	// tracker.handoff_evidence to off instead.
 	MaxConsecutiveAbsences int
+
+	// MaxConsecutiveNoOpTurns bounds how many consecutive turns within one
+	// worker session may complete with 0 tool calls, 0 new commits, and 0
+	// workspace file changes before the no-op thrash circuit-breaker exits
+	// the turn loop early instead of burning remaining MaxTurns. Any
+	// productive turn resets the counter to zero. Defaults to 3 when the
+	// key is absent from WORKFLOW.md; 0 disables the circuit-breaker;
+	// negative values are rejected.
+	MaxConsecutiveNoOpTurns int
 }
+
+// DefaultMaxConsecutiveNoOpTurns is the built-in default for
+// [AgentConfig.MaxConsecutiveNoOpTurns] when omitted from configuration.
+const DefaultMaxConsecutiveNoOpTurns = 3
 
 // TurnLimit returns the most turns a session runs: MaxTurns, or 1 when
 // MaxTurns is below 1.
@@ -1532,27 +1545,46 @@ func buildAgentConfig(m map[string]any) (AgentConfig, error) {
 		}
 	}
 
+	maxConsecutiveNoOpTurns := DefaultMaxConsecutiveNoOpTurns
+	if v, exists := m["max_consecutive_no_op_turns"]; exists && v != nil {
+		parsed, err := coerceInt(v)
+		if err != nil {
+			return AgentConfig{}, &ConfigError{
+				Field:   "agent.max_consecutive_no_op_turns",
+				Message: integerFaultMessage(err, fmt.Sprintf("invalid integer value: %v", v)),
+			}
+		}
+		maxConsecutiveNoOpTurns = parsed
+	}
+	if maxConsecutiveNoOpTurns < 0 {
+		return AgentConfig{}, &ConfigError{
+			Field:   "agent.max_consecutive_no_op_turns",
+			Message: "must be non-negative",
+		}
+	}
+
 	return AgentConfig{
-		Kind:                   kind,
-		Command:                command.Line,
-		CommandArgv:            command.Argv,
-		TurnTimeoutMS:          turnTimeoutMS,
-		ReadTimeoutMS:          readTimeoutMS,
-		StallTimeoutMS:         stallTimeoutMS,
-		ToolCallTimeoutMS:      toolCallTimeoutMS,
-		StopGraceMS:            stopGraceMS,
-		MaxConcurrentAgents:    maxConcurrent,
-		MaxTurns:               maxTurns,
-		MaxRetryBackoffMS:      maxRetryBackoff,
-		MaxConcurrentByState:   byState,
-		MaxSessions:            maxSessions,
-		MaxTokens:              maxTokens,
-		MaxCostUSD:             maxCostUSD,
-		MaxDailyCostUSD:        maxDailyCostUSD,
-		MaxWeeklyCostUSD:       maxWeeklyCostUSD,
-		MaxMonthlyCostUSD:      maxMonthlyCostUSD,
-		TokenWarningPercent:    tokenWarningPercent,
-		MaxConsecutiveAbsences: maxConsecutiveAbsences,
+		Kind:                    kind,
+		Command:                 command.Line,
+		CommandArgv:             command.Argv,
+		TurnTimeoutMS:           turnTimeoutMS,
+		ReadTimeoutMS:           readTimeoutMS,
+		StallTimeoutMS:          stallTimeoutMS,
+		ToolCallTimeoutMS:       toolCallTimeoutMS,
+		StopGraceMS:             stopGraceMS,
+		MaxConcurrentAgents:     maxConcurrent,
+		MaxTurns:                maxTurns,
+		MaxRetryBackoffMS:       maxRetryBackoff,
+		MaxConcurrentByState:    byState,
+		MaxSessions:             maxSessions,
+		MaxTokens:               maxTokens,
+		MaxCostUSD:              maxCostUSD,
+		MaxDailyCostUSD:         maxDailyCostUSD,
+		MaxWeeklyCostUSD:        maxWeeklyCostUSD,
+		MaxMonthlyCostUSD:       maxMonthlyCostUSD,
+		TokenWarningPercent:     tokenWarningPercent,
+		MaxConsecutiveAbsences:  maxConsecutiveAbsences,
+		MaxConsecutiveNoOpTurns: maxConsecutiveNoOpTurns,
 	}, nil
 }
 

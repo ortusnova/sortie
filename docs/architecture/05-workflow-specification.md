@@ -284,6 +284,13 @@ Fields:
   - Overridable through `SORTIE_AGENT_MAX_CONSECUTIVE_ABSENCES`.
   - Changes are re-applied at runtime and affect every lane that evaluates the ceiling: future worker exits, retry timer evaluations, and the poll tick's park sweep.
   - The separate `max_sessions` governs the total per-issue session budget.
+- `max_consecutive_no_op_turns` (integer)
+  - Default: `3`.
+  - Bounds how many consecutive turns within one worker session may complete with 0 tool calls, 0 new commits, and 0 workspace file changes (without writing a completion or status marker) before the no-op thrash circuit-breaker exits the turn loop early instead of burning remaining `max_turns`.
+  - Any productive turn (tool call > 0, new commit, or file delta) resets the counter to zero.
+  - `0` disables the circuit-breaker; negative values are rejected as a configuration error at parse time.
+  - Overridable through `SORTIE_AGENT_MAX_CONSECUTIVE_NO_OP_TURNS`.
+  - Takes effect for future worker attempts, not an in-flight session.
 - `stop_grace_ms` (integer)
   - Default: `5000`.
   - The period an adapter waits, after sending a catchable termination signal, for the agent to exit on its own before it force-terminates the process group.
