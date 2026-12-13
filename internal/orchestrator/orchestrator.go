@@ -1512,6 +1512,25 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 	var dispatched, dispatchedByRule, dispatchedByDefault, dispatchedByFallback int
 	var heldByBlockers, blockersUnresolvedHeld, blockersNotReadHeld, blockersIncompleteHeld int
 	var readFailures int
+	// prevHeldScarce carries scarce-capability issues that were already
+	// held for a worker on the previous tick so non-scarce candidates
+	// earlier in input do not steal headroom from draining scarce workers.
+	var prevHeldScarce []worker.Requires
+	if o.remote != nil && isRemoteKind(cfg.Environment) {
+		for _, candidateIssue := range input {
+			h := o.state.Held[candidateIssue.ID]
+			if h == nil || h.Reason != SkipNoWorker {
+				continue
+			}
+			if o.state.StandingHolds[candidateIssue.ID] != nil || !passesEligibilityGates(candidateIssue, o.state, activeSet, terminalSet) {
+				continue
+			}
+			if req := issueRequires(cfg, candidateIssue, ""); req.Scarce() {
+				prevHeldScarce = append(prevHeldScarce, req)
+			}
+		}
+	}
+	var heldScarce []worker.Requires
 	for i, issue := range input {
 		if standing := o.state.StandingHolds[issue.ID]; standing != nil && passesEligibilityGates(issue, o.state, activeSet, terminalSet) {
 			held.hold(issue, standingHeldEntry(standing))
@@ -1600,8 +1619,21 @@ func (o *Orchestrator) handleTick(ctx context.Context) {
 			o.once.deferFor(issue.ID, deferTick)
 			continue
 		}
-		if wait := o.workerWait(cfg, issue, ""); wait != nil {
+		var extraAhead []worker.Requires
+		if o.remote != nil && isRemoteKind(cfg.Environment) {
+			req := issueRequires(cfg, issue, "")
+			extraAhead = heldScarce
+			if !req.Scarce() && len(prevHeldScarce) > 0 {
+				extraAhead = append(slices.Clone(heldScarce), prevHeldScarce...)
+			}
+		}
+		if wait := o.workerWait(cfg, issue, "", extraAhead...); wait != nil {
 			held.hold(issue, HeldEntry{Reason: SkipNoWorker, Worker: wait})
+			if o.remote != nil && isRemoteKind(cfg.Environment) {
+				if req := issueRequires(cfg, issue, ""); req.Scarce() {
+					heldScarce = append(heldScarce, req)
+				}
+			}
 			o.once.deferFor(issue.ID, deferTick)
 			continue
 		}

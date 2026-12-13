@@ -245,3 +245,95 @@ func TestRefreshWorkerQueue_AQueuedJobIsNotRunning(t *testing.T) {
 		t.Errorf("after the grant: queued %v, granted at %v, stall reference %v; want measured from %v", e.WorkerQueued, e.WorkerGrantedAt, stallReference(e), later)
 	}
 }
+
+// When a scarce-capability job is waiting for headroom on the only capable
+// worker, capability-free candidates do not steal that worker's remaining
+// CPUs, regardless of whether they appear after or before the scarce job in
+// dispatch order.
+func TestHandleTick_ScarceJobDrainsWorkerAgainstJumpers(t *testing.T) {
+	taichiCPU := func(cpu float64) worker.Declaration {
+		d := taichiWorker(210)
+		d.Free.CPU = cpu
+		d.Free.MemGiB = 48
+		return d
+	}
+
+	t.Run("later capability-free candidate waits while scarce job drains taichi", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		h := remoteHoldHarness(t, 4, ons54(), ons60())
+		h.o.remote.matcher.CheckIn("taichi", taichiCPU(6))
+
+		h.o.handleTick(ctx)
+
+		requireHeld(t, h, "issue-54", SkipNoWorker)
+		got := requireHeld(t, h, "issue-60", SkipNoWorker)
+		want := []string{"worker taichi: draining for a scarce-capability job"}
+		if got.Worker == nil || !reflect.DeepEqual(got.Worker.Waiting, want) {
+			t.Errorf("State.Held[issue-60].Worker = %+v, want waiting %v", got.Worker, want)
+		}
+		if len(h.state.Running) != 0 {
+			t.Errorf("running = %d, want 0 while taichi drains for issue-54", len(h.state.Running))
+		}
+	})
+
+	t.Run("earlier capability-free candidate waits behind previously held scarce job", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		plain := candidate("issue-60", "ONS-60")
+		one, two := 1, 2
+		plain.Priority = &one
+		scarce := candidate("issue-54", "ONS-54", "sortie-repository:homelab")
+		scarce.Priority = &two
+
+		h := remoteHoldHarness(t, 4, scarce)
+		h.o.remote.matcher.CheckIn("taichi", taichiCPU(6))
+
+		// First tick holds the scarce job for headroom.
+		h.o.handleTick(ctx)
+		requireHeld(t, h, "issue-54", SkipNoWorker)
+
+		// Next tick introduces a higher-priority capability-free issue; taichi
+		// keeps draining for the already-waiting scarce job.
+		h.tracker.candidates = []domain.Issue{plain, scarce}
+		h.o.handleTick(ctx)
+		requireHeld(t, h, "issue-60", SkipNoWorker)
+		requireHeld(t, h, "issue-54", SkipNoWorker)
+		if len(h.state.Running) != 0 {
+			t.Fatalf("running = %d, want 0 while taichi drains", len(h.state.Running))
+		}
+
+		// Once taichi has exactly 8 CPUs free, the scarce job claims them and
+		// the capability-free issue waits without starving it.
+		h.o.remote.matcher.CheckIn("taichi", taichiCPU(8))
+		h.o.handleTick(ctx)
+		if _, running := h.state.Running["issue-54"]; !running {
+			t.Errorf("issue-54 not running once taichi has 8 CPUs; held: %+v", h.state.Held["issue-54"])
+		}
+		if _, running := h.state.Running["issue-60"]; running {
+			t.Error("issue-60 jumped ahead of issue-54 on 8-CPU taichi")
+		}
+	})
+
+	t.Run("two previously held scarce jobs do not livelock when room opens", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		s1 := ons54()
+		s2 := candidate("issue-55", "ONS-55", "sortie-repository:homelab")
+		two := 2
+		s2.Priority = &two
+
+		h := remoteHoldHarness(t, 4, s1, s2)
+		h.o.remote.matcher.CheckIn("taichi", taichiCPU(6))
+		h.o.handleTick(ctx)
+		requireHeld(t, h, "issue-54", SkipNoWorker)
+		requireHeld(t, h, "issue-55", SkipNoWorker)
+
+		h.o.remote.matcher.CheckIn("taichi", taichiCPU(8))
+		h.o.handleTick(ctx)
+		if _, running := h.state.Running["issue-54"]; !running {
+			t.Errorf("issue-54 not running with 8 CPUs free; held: %+v", h.state.Held["issue-54"])
+		}
+		requireHeld(t, h, "issue-55", SkipNoWorker)
+	})
+}
