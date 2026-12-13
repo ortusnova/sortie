@@ -762,3 +762,98 @@ func TestReviewAdversarialRegressions(t *testing.T) {
 		}
 	})
 }
+
+// An unplaceable scarce-capability job reserves its capable workers to drain
+// so capability-free jobs cannot perpetually jump ahead of it, while still
+// routing capability-free jobs to non-scarce workers and admitting jobs of
+// the same scarcity class.
+func TestScarceWorkerDrainingPreventsStarvation(t *testing.T) {
+	nested8 := Requires{Capabilities: []string{"nested", "smolvm"}, CPU: 8, MemGiB: 16, DiskGiB: 60}
+	nested4 := Requires{Capabilities: []string{"nested", "smolvm"}, CPU: 4, MemGiB: 12, DiskGiB: 40}
+	plain4 := Requires{Capabilities: []string{"smolvm"}, CPU: 4, MemGiB: 8, DiskGiB: 20}
+
+	taichiBusy := func() Declaration {
+		d := workstation()
+		d.Backends = []string{"smolvm"}
+		d.RunSlots = 4
+		d.Running = 1
+		d.Free = Free{CPU: 6, MemGiB: 48, DiskGiB: 200}
+		return d
+	}
+
+	t.Run("draining scarce worker refuses capability-free jumper", func(t *testing.T) {
+		m := newM(&clock{t: time.Unix(0, 0)})
+		m.CheckIn("taichi", taichiBusy())
+
+		why, ok := m.Placeable(plain4, nested8)
+		if ok {
+			t.Fatal("Placeable(plain4, nested8) = true, want false while taichi drains for nested8")
+		}
+		want := []string{"worker taichi: draining for a scarce-capability job"}
+		if !reflect.DeepEqual(why, want) {
+			t.Fatalf("Placeable(plain4, nested8) waiting = %v, want %v", why, want)
+		}
+
+		// Queue both jobs and verify Poll also withholds plain4 from taichi.
+		m.Submit(Job{ID: "HL-1", Attempt: 1, Requires: nested8})
+		m.Submit(Job{ID: "PLAIN-1", Attempt: 1, Requires: plain4})
+		if _, offered, err := m.Poll("taichi"); err != nil || offered {
+			t.Fatalf("Poll(taichi) = offered:%v err:%v, want no offer while draining", offered, err)
+		}
+	})
+
+	t.Run("capability-free job still uses non-scarce worker while scarce worker drains", func(t *testing.T) {
+		m := newM(&clock{t: time.Unix(0, 0)})
+		m.CheckIn("taichi", taichiBusy())
+		plainWorker := gvisor()
+		plainWorker.Backends = []string{"smolvm"}
+		plainWorker.RunSlots = 4
+		plainWorker.Free = Free{CPU: 6, MemGiB: 16, DiskGiB: 80}
+		m.CheckIn("gvisor", plainWorker)
+
+		if why, ok := m.Placeable(plain4, nested8); !ok {
+			t.Fatalf("Placeable(plain4, nested8) = false (%v), want true on gvisor", why)
+		}
+		m.Submit(Job{ID: "HL-1", Attempt: 1, Requires: nested8})
+		m.Submit(Job{ID: "PLAIN-1", Attempt: 1, Requires: plain4})
+		if _, offered, err := m.Poll("taichi"); err != nil || offered {
+			t.Fatalf("Poll(taichi) = offered:%v err:%v, want taichi kept draining", offered, err)
+		}
+		off, offered, err := m.Poll("gvisor")
+		if err != nil || !offered || off.Job.ID != "PLAIN-1" {
+			t.Fatalf("Poll(gvisor) = job:%q offered:%v err:%v, want PLAIN-1", off.Job.ID, offered, err)
+		}
+	})
+
+	t.Run("same scarce class still runs on draining worker", func(t *testing.T) {
+		m := newM(&clock{t: time.Unix(0, 0)})
+		m.CheckIn("taichi", taichiBusy())
+
+		if why, ok := m.Placeable(nested4, nested8); !ok {
+			t.Fatalf("Placeable(nested4, nested8) = false (%v), want true for same scarce class", why)
+		}
+	})
+
+	t.Run("uncapable scarce job does not drain non-scarce workers", func(t *testing.T) {
+		m := newM(&clock{t: time.Unix(0, 0)})
+		plainWorker := gvisor()
+		plainWorker.Backends = []string{"smolvm"}
+		plainWorker.RunSlots = 4
+		plainWorker.Free = Free{CPU: 6, MemGiB: 16, DiskGiB: 80}
+		m.CheckIn("gvisor", plainWorker)
+
+		if why, ok := m.Placeable(plain4, nested8); !ok {
+			t.Fatalf("Placeable(plain4, nested8) with only gvisor = false (%v), want true", why)
+		}
+	})
+}
+
+func place(workers []Worker, jobs []Job, poller string) []int {
+	_, where, _, _ := placeWithGrants(workers, jobs, poller)
+	return where
+}
+
+func waiting(j Job, workers []Worker) []string {
+	out, _ := waitingReasons(j, workers)
+	return out
+}

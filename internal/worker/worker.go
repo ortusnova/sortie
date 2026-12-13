@@ -532,6 +532,34 @@ func (r Requires) needsKVM() bool {
 	return slices.Contains(r.Capabilities, "kvm")
 }
 
+const (
+	scarceNested uint8 = 1 << iota
+	scarceGPU
+	scarceKVM
+)
+
+// scarceMask returns the bitmask of scarce capabilities (nested, GPU,
+// KVM) required by r.
+func (r Requires) scarceMask() uint8 {
+	var m uint8
+	if r.needsNested() {
+		m |= scarceNested
+	}
+	if r.needsGPU() {
+		m |= scarceGPU
+	}
+	if r.needsKVM() {
+		m |= scarceKVM
+	}
+	return m
+}
+
+// Scarce reports whether r requires at least one scarce capability
+// (nested virtualization, GPU, or KVM).
+func (r Requires) Scarce() bool {
+	return r.scarceMask() != 0
+}
+
 func (r Requires) requiresCapability(c string) bool {
 	if slices.ContainsFunc(r.Capabilities, func(k string) bool {
 		if k == c {
@@ -1351,9 +1379,11 @@ func lacksRequires(d Declaration, r Requires) []string {
 	return out
 }
 
-// place decides which of workers takes each of jobs now, charging each
-// worker what its grant takes, and returns the index of its worker per
-// job, -1 for a job that waits.
+// placeWithGrants decides which of workers takes each of jobs now, charging
+// each worker what its grant takes, and returns the placement evaluation
+// order, the index of its worker per job (-1 for a job that waits), per-job
+// granted resources (zero for a job that waits), and per-worker
+// scarce-capability drain masks for unplaceable scarce jobs.
 //
 // Placement runs in two deterministic passes. The hard-filter pass
 // eliminates any worker that is gone, lacks a required capability or
@@ -1368,14 +1398,7 @@ func lacksRequires(d Declaration, r Requires) []string {
 // need them), then fewest spare capabilities the job does not need,
 // then lowest live PSI pressure, then the polling worker, then
 // lexicographical worker ID.
-func place(workers []Worker, jobs []Job, poller string) []int {
-	_, where, _ := placeWithGrants(workers, jobs, poller)
-	return where
-}
-
-// placeWithGrants is [place], also returning placement evaluation order
-// and per-job granted resources (zero for a job that waits).
-func placeWithGrants(workers []Worker, jobs []Job, poller string) (order, where []int, grants []Grant) {
+func placeWithGrants(workers []Worker, jobs []Job, poller string) (order, where []int, grants []Grant, draining []uint8) {
 	capableOf := make([]int, len(jobs))
 	order = make([]int, len(jobs))
 	for k, j := range jobs {
@@ -1389,9 +1412,17 @@ func placeWithGrants(workers []Worker, jobs []Job, poller string) (order, where 
 	sort.SliceStable(order, func(a, b int) bool { return capableOf[order[a]] < capableOf[order[b]] })
 	where = make([]int, len(jobs))
 	grants = make([]Grant, len(jobs))
+	// draining tracks scarce capabilities for which each worker is reserved
+	// to drain after an unplaceable scarce job earlier in order, so jobs
+	// lacking those capabilities do not perpetually steal its headroom.
+	draining = make([]uint8, len(workers))
 	for _, k := range order {
+		reqMask := jobs[k].Requires.scarceMask()
 		best, bestScore := -1, candidate{}
 		for i := range workers {
+			if draining[i]&^reqMask != 0 {
+				continue
+			}
 			if len(misfits(&workers[i], jobs[k])) > 0 {
 				continue
 			}
@@ -1405,9 +1436,18 @@ func placeWithGrants(workers []Worker, jobs []Job, poller string) (order, where 
 			g := jobs[k].Requires.bounds().grant(workers[best].Available)
 			workers[best].take(g)
 			grants[k] = g
+		} else if reqMask != 0 && capableOf[k] > 0 {
+			b := jobs[k].Requires.bounds()
+			if b.CPU.Valid() && b.MemGiB.Valid() && b.DiskGiB.Valid() {
+				for i := range workers {
+					if capable(&workers[i], jobs[k]) {
+						draining[i] |= reqMask
+					}
+				}
+			}
 		}
 	}
-	return order, where, grants
+	return order, where, grants, draining
 }
 
 // candidate is a worker's scoring vector for one job: lower is better on
@@ -1471,7 +1511,7 @@ func (m *Matcher) Poll(workerID string) (Offer, bool, error) {
 		return Offer{}, false, nil
 	}
 	workers := m.workersLocked()
-	order, where, grants := placeWithGrants(workers, m.pending, workerID)
+	order, where, grants, _ := placeWithGrants(workers, m.pending, workerID)
 	for _, i := range order {
 		if where[i] < 0 || workers[where[i]].ID != workerID {
 			continue
@@ -1507,8 +1547,8 @@ func (m *Matcher) Poll(workerID string) (Offer, bool, error) {
 
 // Placeable reports whether a checked-in worker that is not gone could
 // take a job that requires r now, placed with the queued jobs as a poll
-// places them ([place]), and else why it waits, per worker. A job that
-// waits here is better not submitted: no worker would take it.
+// places them ([placeWithGrants]), and else why it waits, per worker. A job
+// that waits here is better not submitted: no worker would take it.
 //
 // ahead is what jobs dispatched but not yet queued require: each is
 // placed after the queued jobs, so a dispatch that sees one free slot
@@ -1523,10 +1563,11 @@ func (m *Matcher) Placeable(r Requires, ahead ...Requires) ([]string, bool) {
 	}
 	probe := Job{Requires: r}
 	jobs = append(jobs, probe)
-	if where := place(workers, jobs, ""); where[len(jobs)-1] >= 0 {
+	_, where, _, draining := placeWithGrants(workers, jobs, "")
+	if where[len(jobs)-1] >= 0 {
 		return nil, true
 	}
-	return waiting(probe, workers), false
+	return waitingWithDraining(probe, workers, draining), false
 }
 
 // Capable reports whether a checked-in worker that is not gone declares
@@ -1833,16 +1874,35 @@ func (m *Matcher) Snapshot() State {
 // refuses it: every eligible worker is taken by the jobs ahead of it.
 const waitingForPoll = "waiting for a worker to poll"
 
-// waiting says why j waits: per worker, what the hard-filter pass
-// refuses the job for.
-func waiting(j Job, workers []Worker) []string {
-	out, _ := waitingReasons(j, workers)
+// waitingWithDraining says why j waits per worker, additionally reporting
+// any worker withheld to drain for an unplaceable scarce-capability job
+// ahead of j.
+func waitingWithDraining(j Job, workers []Worker, draining []uint8) []string {
+	if len(workers) == 0 {
+		return []string{"no worker has checked in"}
+	}
+	reqMask := j.Requires.scarceMask()
+	var out []string
+	for i := range workers {
+		capability, gate, slots, axes := misfitKinds(&workers[i], j)
+		why := slices.Concat(capability, gate, slots, axes)
+		if len(why) == 0 && i < len(draining) && draining[i]&^reqMask != 0 {
+			why = []string{"draining for a scarce-capability job"}
+		}
+		if len(why) == 0 {
+			continue
+		}
+		out = append(out, fmt.Sprintf("worker %s: %s", workers[i].ID, strings.Join(why, ", ")))
+	}
+	if len(out) == 0 {
+		out = []string{waitingForPoll}
+	}
 	return out
 }
 
-// waitingReasons is [waiting] with each refusal's typed reasons, so a log
-// can count them by kind: a missing capability, a closed pressure gate,
-// a used run slot, or an axis under its minimum.
+// waitingReasons says why j waits per worker along with each refusal's
+// typed reasons, so a log can count them by kind: a missing capability, a
+// closed pressure gate, a used run slot, or an axis under its minimum.
 func waitingReasons(j Job, workers []Worker) ([]string, []string) {
 	if len(workers) == 0 {
 		return []string{"no worker has checked in"}, nil

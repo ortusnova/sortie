@@ -539,12 +539,13 @@ func jobProfileFrom(ctx context.Context) string {
 }
 
 // workerWait returns why no checked-in worker can take issue's remote
-// job now, after the queued jobs, and then the running attempts that
-// have not queued theirs yet, took what they fit; and nil when one can
-// or cfg selects another kind. A job that waits so is not
+// job now, after the queued jobs, the running attempts that have not
+// queued theirs yet, and any extraAhead scarce jobs already held in the
+// same dispatch pass took or reserved what they need; and nil when one
+// can or cfg selects another kind. A job that waits so is not
 // dispatched: it would hold an agent slot, and count as running, until
 // a worker took it.
-func (o *Orchestrator) workerWait(cfg config.ServiceConfig, issue domain.Issue, profile string) *WorkerHold {
+func (o *Orchestrator) workerWait(cfg config.ServiceConfig, issue domain.Issue, profile string, extraAhead ...worker.Requires) *WorkerHold {
 	if o.remote == nil || !isRemoteKind(cfg.Environment) {
 		return nil
 	}
@@ -558,6 +559,7 @@ func (o *Orchestrator) workerWait(cfg config.ServiceConfig, issue domain.Issue, 
 			ahead = append(ahead, issueRequires(cfg, e.Issue, e.JobProfile))
 		}
 	}
+	ahead = append(ahead, extraAhead...)
 	waiting, ok := o.remote.matcher.Placeable(requires, ahead...)
 	if ok {
 		return nil
